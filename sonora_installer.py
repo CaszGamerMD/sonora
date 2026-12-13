@@ -1,4 +1,9 @@
-"""Per-user Sonora Studio installer with the verified ACE Music Flash CLI."""
+"""Per-user Sonora Studio installer.
+
+Copies the app, the replaceable LGPL FFmpeg runtime, and license notices.
+It does not bundle a music engine or model weights. An optional checkbox
+asks Sonora to download the official ACE-Step package the first time it opens.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +11,6 @@ import hashlib
 import json
 import os
 import queue
-import re
 import shutil
 import subprocess
 import sys
@@ -16,7 +20,6 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
-import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -171,7 +174,8 @@ def paths_overlap(left: Path, right: Path) -> bool:
     return left_text == right_text or left_text.startswith(right_text + "/") or right_text.startswith(left_text + "/")
 
 
-def save_settings(flash_install_dir: Path, models_dir: Path, output_dir: Path, *, license_accepted: bool) -> None:
+def save_settings(output_dir: Path, *, flash_install_dir: Path | None = None, models_dir: Path | None = None, setup_acestep: bool = False) -> None:
+    """Record install paths. Flash is stored only when its CLI is already on disk."""
     APP_DATA.mkdir(parents=True, exist_ok=True)
     path = APP_DATA / "config.json"
     try:
@@ -180,112 +184,17 @@ def save_settings(flash_install_dir: Path, models_dir: Path, output_dir: Path, *
             config = {}
     except (OSError, ValueError):
         config = {}
-    config.update({
-        "flash_install_dir": str(flash_install_dir),
-        "flash_exe": str(flash_install_dir / "acemusic.exe"),
-        "flash_models_dir": str(models_dir),
-        "output_dir": str(output_dir),
-    })
-    if license_accepted:
-        config["flash_license_accepted"] = True
+    config["output_dir"] = str(output_dir)
+    flash_exe = flash_install_dir / "acemusic.exe" if flash_install_dir else None
+    if flash_exe is not None and flash_exe.is_file():
+        config["flash_install_dir"] = str(flash_install_dir)
+        config["flash_exe"] = str(flash_exe)
+    if models_dir is not None and (models_dir.is_dir() or (flash_exe is not None and flash_exe.is_file())):
+        config["flash_models_dir"] = str(models_dir)
+    config["pending_acestep_setup"] = bool(setup_acestep)
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, path)
-
-
-def install_flash_cli(target_dir: Path, emit, cancelled: threading.Event) -> Path:
-    """Disabled. Sonora must not download ACE Music Flash."""
-    raise RuntimeError(
-        "Sonora does not download ACE Music Flash. Install the official CLI yourself "
-        "and choose it in the Generate page if you want that engine."
-    )
-    target_dir.mkdir(parents=True, exist_ok=True)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    executable = target_dir / "acemusic.exe"
-    if executable.is_file():
-        try:
-            result = subprocess.run([str(executable), "--version"], capture_output=True, text=True, timeout=15, check=False)
-            if result.returncode == 0:
-                emit(("status", "Using the existing ACE Music Flash CLI; it will not be overwritten."))
-                return executable
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-    downloads = APP_DATA / "downloads"
-    downloads.mkdir(parents=True, exist_ok=True)
-    archive = downloads / FLASH_ARCHIVE_NAME
-    checksum_url = f"{FLASH_RELEASE_URL}/{FLASH_ARCHIVE_NAME}.sha256"
-    archive_url = f"{FLASH_RELEASE_URL}/{FLASH_ARCHIVE_NAME}"
-    headers = {"User-Agent": "Sonora-Studio-Setup/1.0"}
-    try:
-        with urllib.request.urlopen(urllib.request.Request(checksum_url, headers=headers), timeout=30) as response:
-            if urlsplit(response.geturl()).scheme.lower() != "https":
-                raise RuntimeError("The ACE Music checksum download was redirected to an insecure URL.")
-            checksum_text = response.read(4096).decode("ascii", "strict")
-        match = re.search(r"\b([0-9a-fA-F]{64})\b", checksum_text)
-        if not match:
-            raise RuntimeError("The official ACE Music release did not return a valid SHA-256 checksum.")
-        expected_hash = match.group(1).lower()
-        emit(("status", "Downloading ACE Music Flash's official Windows CLI…"))
-        with urllib.request.urlopen(urllib.request.Request(archive_url, headers=headers), timeout=45) as response:
-            if urlsplit(response.geturl()).scheme.lower() != "https":
-                raise RuntimeError("The ACE Music download was redirected to an insecure URL.")
-            try:
-                expected_size = int(response.headers.get("Content-Length", "0") or 0)
-            except ValueError:
-                expected_size = 0
-            if expected_size > 32 * 1024**2:
-                raise RuntimeError("The ACE Music CLI archive is unexpectedly large; setup stopped safely.")
-            received = 0
-            with archive.open("wb") as output:
-                while True:
-                    if cancelled.is_set():
-                        raise RuntimeError("ACE Music CLI download cancelled.")
-                    chunk = response.read(128 * 1024)
-                    if not chunk:
-                        break
-                    received += len(chunk)
-                    if received > 32 * 1024**2:
-                        raise RuntimeError("The ACE Music CLI archive exceeded the expected size; setup stopped safely.")
-                    output.write(chunk)
-                    emit(("flash-download", received, expected_size))
-                output.flush()
-                os.fsync(output.fileno())
-    except urllib.error.URLError as error:
-        raise RuntimeError(f"Could not download the official ACE Music Flash CLI: {error}") from error
-    if archive.stat().st_size < 100_000 or (expected_size and archive.stat().st_size != expected_size):
-        raise RuntimeError("The ACE Music CLI download is incomplete. Rerun setup to download it again.")
-    actual_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
-    if actual_hash != expected_hash:
-        archive.unlink(missing_ok=True)
-        raise RuntimeError("The ACE Music CLI archive failed its official SHA-256 integrity check.")
-    if cancelled.is_set():
-        raise RuntimeError("Setup was cancelled before installing the ACE Music CLI.")
-
-    temporary = target_dir / "acemusic.exe.new"
-    try:
-        with zipfile.ZipFile(archive) as bundle:
-            entries = [entry for entry in bundle.infolist() if entry.filename == "acemusic.exe" and not entry.is_dir()]
-            if len(entries) != 1 or entries[0].file_size > 32 * 1024**2:
-                raise RuntimeError("The official ACE Music archive did not contain the expected CLI executable.")
-            with bundle.open(entries[0]) as source, temporary.open("wb") as output:
-                shutil.copyfileobj(source, output)
-                output.flush()
-                os.fsync(output.fileno())
-        result = subprocess.run([str(temporary), "--version"], capture_output=True, text=True, timeout=15, check=False)
-        if result.returncode != 0 or "acemusic" not in (result.stdout + result.stderr).casefold():
-            raise RuntimeError("The extracted ACE Music CLI failed its version check.")
-        if executable.exists():
-            backup = target_dir / "acemusic.previous.exe"
-            if backup.exists():
-                backup = target_dir / f"acemusic.previous-{int(time.time())}.exe"
-            os.replace(executable, backup)
-        os.replace(temporary, executable)
-        emit(("status", f"Installed verified ACE Music Flash CLI: {executable}"))
-        return executable
-    finally:
-        temporary.unlink(missing_ok=True)
-        archive.unlink(missing_ok=True)
 
 
 def powershell_literal(value: str) -> str:
@@ -406,11 +315,11 @@ Set-ItemProperty -Path $key -Name NoRepair -Value 1 -Type DWord
     temporary.unlink(missing_ok=True)
 
 
-def install_worker(app_target: Path, flash_target: Path, model_target: Path, output_target: Path, desktop: bool, license_accepted: bool, events: queue.Queue, cancelled: threading.Event) -> None:
+def install_worker(app_target: Path, output_target: Path, desktop: bool, setup_acestep: bool, events: queue.Queue, cancelled: threading.Event, flash_target: Path | None = None, model_target: Path | None = None) -> None:
     try:
         APP_DATA.mkdir(parents=True, exist_ok=True)
         install_webview2_runtime(events.put, cancelled)
-        events.put(("status", "ACE Music Flash is not part of this installer. Install it yourself only if you choose that engine."))
+        events.put(("status", "This installer does not include a music engine or model weights."))
         app_target.mkdir(parents=True, exist_ok=True)
         existing_app = app_target / "SonoraStudio.exe"
         if existing_app.exists() and (not existing_app.is_file() or not os.access(existing_app, os.W_OK)):
@@ -446,10 +355,10 @@ def install_worker(app_target: Path, flash_target: Path, model_target: Path, out
         finally:
             temporary_app.unlink(missing_ok=True)
         output_target.mkdir(parents=True, exist_ok=True)
-        save_settings(flash_target, model_target, output_target, license_accepted=False)
+        save_settings(output_target, flash_install_dir=flash_target, models_dir=model_target, setup_acestep=setup_acestep)
         write_uninstaller(app_target, app_path, desktop=desktop)
         create_shortcuts(app_path, app_target, desktop=desktop)
-        events.put(("complete", str(app_path)))
+        events.put(("complete", str(app_path), setup_acestep))
     except Exception as error:
         events.put(("error", str(error)))
 
@@ -464,8 +373,8 @@ class Installer:
         self.ttk = ttk
         self.root = tk.Tk()
         self.root.title("Install Sonora Studio")
-        self.root.geometry("700x590")
-        self.root.minsize(700, 590)
+        self.root.geometry("700x680")
+        self.root.minsize(700, 640)
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
         try:
@@ -488,7 +397,8 @@ class Installer:
         self.models_var = tk.StringVar(value=existing_config.get("flash_models_dir", str(MODEL_DEFAULT)))
         self.output_var = tk.StringVar(value=existing_config.get("output_dir", str(OUTPUT_DEFAULT)))
         self.desktop_var = tk.BooleanVar(value=True)
-        self.status_var = tk.StringVar(value="Ready to install. This setup does not download ACE Music Flash, ACE-Step, or stem-model weights.")
+        self.setup_acestep_var = tk.BooleanVar(value=True)
+        self.status_var = tk.StringVar(value="Ready to install. This setup does not include a music engine or model weights.")
         self._build()
         self.root.after(150, self._poll)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
@@ -512,7 +422,12 @@ class Installer:
         terms_link = tk.Label(body, text="ACE Music Flash Community License (only if you install Flash yourself)", fg="#2563eb", cursor="hand2", font=("Segoe UI", 9, "underline"))
         terms_link.pack(anchor="w", pady=(6, 2))
         terms_link.bind("<Button-1>", lambda _event: webbrowser.open(FLASH_LICENSE_URL))
-        ttk.Checkbutton(body, text="Create a desktop shortcut", variable=self.desktop_var).pack(anchor="w", pady=(2, 5))
+        ttk.Checkbutton(body, text="Create a desktop shortcut", variable=self.desktop_var).pack(anchor="w", pady=(8, 2))
+        ttk.Checkbutton(
+            body,
+            text="After install, open Sonora and set up ACE-Step (downloads the official package, not the model weights)",
+            variable=self.setup_acestep_var,
+        ).pack(anchor="w", pady=(2, 5))
         self.status_label = ttk.Label(body, textvariable=self.status_var, wraplength=640, justify="left")
         self.status_label.pack(anchor="w", pady=(2, 6))
         self.progress = ttk.Progressbar(body, mode="determinate", maximum=100)
@@ -538,20 +453,23 @@ class Installer:
         if self.installing:
             return
         app_target = Path(self.app_var.get()).expanduser()
-        flash_target = Path(self.flash_var.get()).expanduser()
-        model_target = Path(self.models_var.get()).expanduser()
         output_target = Path(self.output_var.get()).expanduser()
-        variables = (self.app_var, self.flash_var, self.models_var, self.output_var)
-        paths = (app_target, flash_target, model_target, output_target)
-        if any(not variable.get().strip() for variable in variables):
+        flash_text = self.flash_var.get().strip()
+        model_text = self.models_var.get().strip()
+        flash_target = Path(flash_text).expanduser() if flash_text else None
+        model_target = Path(model_text).expanduser() if model_text else None
+        required = (("App folder", self.app_var, app_target), ("Songs and samples", self.output_var, output_target))
+        optional = tuple(item for item in (("Flash CLI", flash_target), ("Flash models", model_target)) if item[1] is not None)
+        if any(not variable.get().strip() for _, variable, _ in required):
             from tkinter import messagebox
-            messagebox.showerror("Sonora setup", "Choose a folder for each install and data location.", parent=self.root)
+            messagebox.showerror("Sonora setup", "Choose a folder for the app and for songs.", parent=self.root)
             return
+        paths = [path for _, _, path in required] + [path for _, path in optional]
         if any(not path.is_absolute() for path in paths):
             from tkinter import messagebox
             messagebox.showerror("Sonora setup", "All install and data folders must be absolute paths.", parent=self.root)
             return
-        locations = (("App", app_target), ("Flash runtime", flash_target), ("Models", model_target), ("Songs and samples", output_target))
+        locations = [("App", app_target), ("Songs and samples", output_target), *optional]
         overlap = next(((left_name, right_name) for index, (left_name, left) in enumerate(locations) for right_name, right in locations[index + 1:] if paths_overlap(left, right)), None)
         if overlap:
             from tkinter import messagebox
@@ -564,7 +482,7 @@ class Installer:
         self.status_var.set("Starting the per-user installation…")
         threading.Thread(
             target=install_worker,
-            args=(app_target, flash_target, model_target, output_target, self.desktop_var.get(), True, self.events, self.cancelled),
+            args=(app_target, output_target, self.desktop_var.get(), self.setup_acestep_var.get(), self.events, self.cancelled, flash_target, model_target),
             daemon=True,
         ).start()
 
@@ -573,17 +491,7 @@ class Installer:
             while True:
                 event = self.events.get_nowait()
                 kind = event[0]
-                if kind == "flash-download":
-                    self.can_cancel = True
-                    done, total = event[1], event[2]
-                    if total:
-                        self.progress.configure(mode="determinate", value=min(100, done * 100 / total))
-                        self.status_var.set(f"Downloading ACE Music Flash CLI: {done / 1024**2:.1f} / {total / 1024**2:.1f} MB")
-                    else:
-                        self.progress.configure(mode="indeterminate")
-                        self.progress.start(12)
-                        self.status_var.set(f"Downloading ACE Music Flash CLI: {done / 1024**2:.1f} MB received")
-                elif kind == "status":
+                if kind == "status":
                     self.can_cancel = False
                     self.progress.stop()
                     self.progress.configure(mode="indeterminate")
@@ -600,9 +508,13 @@ class Installer:
                 elif kind == "complete":
                     self.progress.stop()
                     self.progress.configure(mode="determinate", value=100)
-                    self.status_var.set("Installation complete. First launch downloads ACE Music's local inference environment and model weights if needed.")
+                    setup_acestep = len(event) > 2 and bool(event[2])
+                    self.status_var.set("Installation complete.")
                     from tkinter import messagebox
-                    messagebox.showinfo("Sonora Studio installed", f"Sonora Studio is installed.\n\n{event[1]}\n\nThe Microsoft WebView2 Runtime has been checked or installed. Start Sonora from your desktop or Start menu. If Flash is already installed, Sonora starts that copy. Otherwise use Set up ACE-Step in the app. This installer does not include model weights.\n\nIf the app fails to open, check %LOCALAPPDATA%\\Sonora Studio\\logs\\launcher.log.", parent=self.root)
+                    follow = "Sonora is opening and will download the official ACE-Step package. Model weights download later, when that server starts." if setup_acestep else "Open Sonora from the Start menu. Use Set up ACE-Step when you want the generator. If Flash is already installed, Sonora can start that copy."
+                    messagebox.showinfo("Sonora Studio installed", f"Sonora Studio is installed.\n\n{event[1]}\n\nThe Microsoft WebView2 Runtime has been checked or installed. This installer did not include a music engine or model weights.\n\n{follow}\n\nIf the app fails to open, check %LOCALAPPDATA%\\Sonora Studio\\logs\\launcher.log.", parent=self.root)
+                    if setup_acestep:
+                        subprocess.Popen([event[1]], cwd=str(Path(event[1]).parent), close_fds=True)
                     self.root.destroy()
                     return
         except queue.Empty:

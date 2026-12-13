@@ -1,0 +1,87 @@
+# Builds the Windows app and SonoraSetup.exe. A tag named v* also publishes a GitHub Release.
+# The installer does not contain a music engine or model weights.
+
+name: Windows installer
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: python -m pytest
+
+      - name: Build SonoraStudio.exe
+        run: python -m PyInstaller --noconfirm sonora.spec
+
+      - name: Build SonoraSetup.exe
+        run: python -m PyInstaller --noconfirm --distpath dist --workpath build/sonora_setup sonora_setup_installer.spec
+
+      - name: Pack a portable folder
+        shell: pwsh
+        run: |
+          $root = "dist/SonoraStudio-portable"
+          New-Item -ItemType Directory -Force -Path "$root/ffmpeg", "$root/LICENSES" | Out-Null
+          Copy-Item "dist/SonoraStudio.exe" $root
+          Copy-Item "third_party/ffmpeg-lgpl/binaries/*" "$root/ffmpeg"
+          Copy-Item "third_party/ffmpeg-lgpl" "$root/LICENSES/ffmpeg-lgpl" -Recurse
+          Remove-Item "$root/LICENSES/ffmpeg-lgpl/binaries" -Recurse -Force
+          Copy-Item "LICENSES/THIRD_PARTY.md" "$root/LICENSES"
+          if (Test-Path "dist/SonoraStudio-portable.zip") { Remove-Item "dist/SonoraStudio-portable.zip" -Force }
+          Compress-Archive -Path $root -DestinationPath "dist/SonoraStudio-portable.zip"
+
+      - name: Upload the installer and portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: SonoraSetup
+          if-no-files-found: error
+          path: |
+            dist/SonoraSetup.exe
+            dist/SonoraStudio-portable.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the build
+        uses: actions/download-artifact@v4
+        with:
+          name: SonoraSetup
+          path: dist
+
+      - name: Publish the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/SonoraSetup.exe
+            dist/SonoraStudio-portable.zip

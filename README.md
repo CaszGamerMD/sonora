@@ -4,6 +4,16 @@ Sonora Studio is a Windows desktop app that takes a lyric and a music direction 
 
 Generation stays on the computer. Sonora does not host an audio API.
 
+## Download
+
+Installers are published on [GitHub Releases](https://github.com/CaszGamerMD/sonora/releases). Download **SonoraSetup.exe**. It installs Sonora for the current Windows user, adds Start menu and optional desktop shortcuts, registers an uninstaller, and includes the LGPL FFmpeg runtime and license notices. It does not include a music engine or model weights. Leave **Set up ACE-Step** checked if you want Sonora to download the official ACE-Step package the first time it opens.
+
+Windows SmartScreen may say “Windows protected your PC” because these builds are not code-signed. Choose **More info**, then **Run anyway**. Code signing is an optional later step. This repository does not store a certificate or any signing secret.
+
+**SonoraStudio-portable.zip** is the same app, FFmpeg, and license files without the setup window. Unzip it and run `SonoraStudio.exe`.
+
+Every push and pull request builds these files in GitHub Actions. A version tag publishes them on a Release. See [Cutting a release](#cutting-a-release).
+
 ## Engines
 
 The studio has a pluggable engine layer. Sonora starts the one that is actually available instead of failing with a connection error.
@@ -35,7 +45,7 @@ Publish opens a checklist for **AethrMusik** (primary), DistroKid, YouTube, Soun
 
 ## Windows app and installer
 
-Build `dist/SonoraStudio.exe` with `pyinstaller --noconfirm sonora.spec`, then `dist/SonoraStudioSetup.exe` with `pyinstaller --noconfirm --distpath dist --workpath build/sonora_setup sonora_setup_installer.spec`. The per-user installer does not need an administrator. It checks or installs Microsoft's signed WebView2 Evergreen Runtime, copies the LGPL FFmpeg runtime and `LICENSES/THIRD_PARTY.md`, and creates Start menu and optional desktop shortcuts.
+Build `dist/SonoraStudio.exe` with `pyinstaller --noconfirm sonora.spec`, then `dist/SonoraSetup.exe` with `pyinstaller --noconfirm --distpath dist --workpath build/sonora_setup sonora_setup_installer.spec`. The per-user installer does not need an administrator. It checks or installs Microsoft's signed WebView2 Evergreen Runtime, copies the LGPL FFmpeg runtime and `LICENSES/THIRD_PARTY.md`, and creates Start menu and optional desktop shortcuts. A checkbox can open Sonora afterward and start the ACE-Step download. GitHub Actions does this build on `windows-latest`; see `.github/workflows/windows-installer.yml`.
 
 It does **not** bundle ACE-Step, ACE Music Flash, or model weights. The app downloads the official ACE-Step package later, from inside the studio. Songs still default to `%USERPROFILE%\Music\Sonora`. Existing `config.json` keys, including an older Flash path, are left in place.
 
@@ -69,6 +79,17 @@ On Windows, after installing:
 4. Open Edit, measure loudness, preview the master, and save it as a new WAV.
 5. If you opt into Demucs, separate on CPU and mute a stem, then save the mix.
 6. Open Release, fill metadata, import a cover, export the package, and open the Aethr checklist. Confirm no API key appears in the project folder.
+
+## Cutting a release
+
+From an up-to-date `main`:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Use a `v` prefix and a version, for example `v1.0.0` or `v1.2.3`. The Windows workflow runs the tests, builds `SonoraSetup.exe` and `SonoraStudio-portable.zip`, and opens a GitHub Release with those files and notes generated from the commits since the previous tag. No certificate, token, or other secret is required for that step. Signing the executables can be added later; do not commit a certificate or a signing password.
 
 ## Licensing
 
