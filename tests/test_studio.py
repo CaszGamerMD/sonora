@@ -233,8 +233,10 @@ def test_streaming_master_targets_lufs_and_true_peak(tmp_path):
     assert report["targetLufs"] == -14.0
 
 
-def test_metadata_roundtrip_and_release_package(tmp_path, monkeypatch):
-    monkeypatch.setattr(sonora_audio, "ffmpeg_executable", lambda: "ffmpeg")
+def test_metadata_roundtrip_and_release_package(tmp_path):
+    ffmpeg = sonora_audio.ffmpeg_executable()
+    if not Path(ffmpeg).is_file() and not __import__("shutil").which(ffmpeg):
+        pytest.skip("ffmpeg is not available")
     source = OUTPUT_DIR / "release-source.wav"
     source.write_bytes(wav_bytes())
     meta = {
