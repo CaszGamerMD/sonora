@@ -1271,13 +1271,18 @@
     window.SonoraStudio?.onStage?.(stage);
   }
 
-  async function checkLocalStudio() {
+  async function checkLocalStudio(attempt = 0) {
     try {
       const response = await fetch('/api/status', { cache: 'no-store' });
       const status = await response.json();
       applyEngineStatus(status);
       if (status.bridgeVersion && status.bridgeVersion < 17) {
         setNotice('Restart Sonora.', 'This page is newer than the local bridge. Close Sonora and open it again.');
+        return;
+      }
+      if (status.readiness === 'starting' && attempt < 90) {
+        setStatusNotice('Checking the music engine…', 'Sonora is reading the local engine in the background.');
+        window.setTimeout(() => checkLocalStudio(attempt + 1), 1000);
         return;
       }
       if (status.ok && status.modelsInitialized) {

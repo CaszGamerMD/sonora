@@ -20,6 +20,7 @@ from sonora_config import APP_DIR as ROOT, FLASH_EXE, FLASH_INSTALL_DIR, LOG_DIR
 
 FLASH_PORTS = range(23765, 23785)
 BRIDGE_PORTS = range(5174, 5200)
+BRIDGE_READY_TIMEOUT = 120
 FLASH_WORK_DIR = USER_DATA_DIR / "flash-sessions"
 FLASH_LICENSE_URL = "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash"
 SAFE_CLOSE_NOTE = "Closing this window is safe. Downloads stop, and the next launch resumes them."
@@ -313,6 +314,36 @@ def get_json(url: str, timeout: float = 2.0) -> dict | None:
             return json.loads(response.read().decode("utf-8"))
     except (OSError, ValueError, urllib.error.URLError):
         return None
+
+
+def wait_for_bridge(base_url: str, status_window, *, timeout: float = BRIDGE_READY_TIMEOUT) -> dict | None:
+    """Wait until /api/ping answers. The startup window keeps painting while this runs."""
+    from sonora_instance import append_bridge_log
+
+    if not base_url.endswith("/"):
+        base_url += "/"
+    status_window.set_phase("Starting the Sonora engine bridge…", log_name="sonora-bridge.log")
+    started = time.monotonic()
+    deadline = started + timeout
+    next_log = started
+    while True:
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            append_bridge_log(f"The in-process bridge on {base_url} did not answer /api/ping within {timeout:.0f}s.")
+            return None
+        ping = get_json(f"{base_url}api/ping", timeout=min(0.5, remaining))
+        if isinstance(ping, dict) and int(ping.get("bridgeVersion", 0) or 0) >= 16:
+            append_bridge_log(f"The bridge answered /api/ping on {base_url} after {time.monotonic() - started:.1f}s.")
+            return ping
+        if not status_window.update():
+            append_bridge_log("The startup window was closed while waiting for the bridge.")
+            return None
+        now = time.monotonic()
+        if now >= next_log:
+            append_bridge_log(f"Waiting for /api/ping on {base_url} ({int(now - started)}s).")
+            next_log = now + 5
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
 
 
 def port_is_open(port: int) -> bool:
@@ -788,15 +819,18 @@ def main() -> int:
         status.close()
         return 1
     studio_url = f"http://127.0.0.1:{bridge_port}/"
-    bridge = get_json(f"{studio_url}api/status", timeout=20)
-    if bridge is None or int(bridge.get("bridgeVersion", 0) or 0) < 16:
-        append_bridge_log(f"The in-process bridge on {studio_url} did not answer /api/status.")
-        show_message(
-            "Sonora startup",
-            bridge_failure_message(bridge_port, f"The local bridge did not answer on {studio_url}."),
-            error=True,
-            parent=status.root,
-        )
+    bridge = wait_for_bridge(studio_url, status, timeout=BRIDGE_READY_TIMEOUT)
+    if bridge is None:
+        if not status.cancelled:
+            show_message(
+                "Sonora startup",
+                bridge_failure_message(
+                    bridge_port,
+                    f"The local bridge did not answer /api/ping on {studio_url} within {BRIDGE_READY_TIMEOUT} seconds.",
+                ),
+                error=True,
+                parent=status.root,
+            )
         bridge_server.shutdown()
         bridge_server.server_close()
         status.close()
