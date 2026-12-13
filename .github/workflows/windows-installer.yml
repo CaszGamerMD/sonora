@@ -1,4 +1,6 @@
-# Builds the Windows app and SonoraSetup.exe. A tag named v* also publishes a GitHub Release.
+# Builds the Windows app and SonoraSetup.exe.
+# A published GitHub Release, a tag push (0.1.0 or v0.1.0), or a manual run
+# attaches SonoraSetup.exe and the portable zip to that release.
 # The installer does not contain a music engine or model weights.
 
 name: Windows installer
@@ -6,21 +8,54 @@ name: Windows installer
 on:
   push:
   pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the installer to, with or without a v prefix (for example 0.1.0)
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+# A tag push and the release that publishes that tag share github.ref, so the
+# later run cancels the earlier one instead of building twice. A manual run
+# uses the same group as that tag. Assets are replaced if a run still overlaps.
 concurrency:
-  group: windows-installer-${{ github.workflow }}-${{ github.ref }}
+  group: windows-installer-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 90
+    outputs:
+      release_tag: ${{ steps.release_tag.outputs.tag }}
     steps:
+      - name: Check the release tag
+        id: release_tag
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          tag=$(printf '%s' "$RELEASE_TAG" | tr -d '[:space:]')
+          if [[ ! "$tag" =~ ^[vV]?[0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "Enter a tag such as 0.1.0 or v0.1.0." >&2
+            exit 1
+          fi
+          if ! git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${tag}" >/dev/null; then
+            echo "Tag ${tag} is not on origin." >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
       - name: Check out the repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release_tag.outputs.tag || github.sha }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -66,7 +101,7 @@ jobs:
             dist/SonoraStudio-portable.zip
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -78,10 +113,26 @@ jobs:
           name: SonoraSetup
           path: dist
 
-      - name: Publish the GitHub Release
+      - name: Decide whether to generate notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build.outputs.release_tag || github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          generate=false
+          if [ "$EVENT_NAME" = "push" ] && ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            generate=true
+          fi
+          echo "generate=${generate}" >> "$GITHUB_OUTPUT"
+
+      - name: Attach the installer to the release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          tag_name: ${{ needs.build.outputs.release_tag || github.ref_name }}
+          generate_release_notes: ${{ steps.notes.outputs.generate == 'true' }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
           files: |
             dist/SonoraSetup.exe
             dist/SonoraStudio-portable.zip
