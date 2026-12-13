@@ -14,6 +14,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+from sonora_boot import close_boot_splash
 from sonora_config import APP_DIR as ROOT, FLASH_EXE, FLASH_INSTALL_DIR, LOG_DIR, MODEL_DIR, USER_DATA_DIR
 
 FLASH_PORTS = range(23765, 23785)
@@ -109,6 +110,7 @@ def start_logged_process(name: str, command: list[str], *, cwd: Path, env: dict[
 
 
 def show_message(title: str, message: str, *, error: bool = False) -> None:
+    close_boot_splash()
     try:
         import tkinter as tk
         from tkinter import messagebox
@@ -160,6 +162,9 @@ class StartupStatus:
         self.progress.pack(padx=24, pady=(0, 16))
         self.progress.start(12)
         self.root.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.root.update_idletasks()
+        self.root.update()
+        close_boot_splash()
 
     def cancel(self):
         self.cancelled = True
@@ -432,6 +437,8 @@ class SonoraBridge:
 
 
 def main() -> int:
+    if "--self-test" in sys.argv[1:] or "--bridge" in sys.argv[1:]:
+        close_boot_splash()
     if "--self-test" in sys.argv[1:]:
         required = ("index.html", "app.js", "styles.css")
         missing = [name for name in required if not (ROOT / name).is_file()]
@@ -563,9 +570,11 @@ def main() -> int:
             time.sleep(0.25)
         else:
             print(f"The Sonora local bridge did not start on 127.0.0.1:{bridge_port}.")
+            close_boot_splash()
             return 1
     if int(bridge.get("bridgeVersion", 0) or 0) < 16:
         print("The current Sonora bridge is outdated; it was left untouched. Select another free local bridge port and restart.")
+        close_boot_splash()
         return 1
 
     print("Sonora Studio is running locally. Close its window to leave the app.")
@@ -580,6 +589,7 @@ def main() -> int:
             min_size=(760, 650),
             background_color="#111210",
         )
+        close_boot_splash()
         webview.start(gui="edgechromium", debug=False)
     except Exception as error:
         print(f"Sonora's WebView2 window failed to open: {type(error).__name__}: {error}")

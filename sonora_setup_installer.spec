@@ -35,9 +35,20 @@ a = Analysis(
     optimize=1,
 )
 pyz = PYZ(a.pure)
+# The PNG already says "Starting Sonora setup…". Leave text_pos unset so the
+# bootloader does not cover that sentence with extraction progress.
+splash = Splash(
+    str(root / "assets" / "sonora-setup-splash.png"),
+    binaries=a.binaries,
+    datas=a.datas,
+    always_on_top=True,
+    minify_script=True,
+)
 exe = EXE(
     pyz,
     a.scripts,
+    splash,
+    splash.binaries,
     a.binaries,
     a.datas,
     [],
@@ -47,6 +58,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,
+    version=str(root / "assets" / "sonora_setup_version.txt"),
     icon=str(root / "assets" / "sonora.ico"),
     disable_windowed_traceback=False,
     argv_emulation=False,
