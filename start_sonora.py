@@ -20,8 +20,6 @@ from sonora_config import APP_DIR as ROOT, FLASH_EXE, FLASH_INSTALL_DIR, LOG_DIR
 
 FLASH_PORTS = range(23765, 23785)
 BRIDGE_PORTS = range(5174, 5200)
-BRIDGE_START_SECONDS = 120
-BRIDGE_PHASE = "Starting the Sonora engine bridge…"
 FLASH_WORK_DIR = USER_DATA_DIR / "flash-sessions"
 FLASH_LICENSE_URL = "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash"
 SAFE_CLOSE_NOTE = "Closing this window is safe. Downloads stop, and the next launch resumes them."
@@ -643,22 +641,7 @@ def bridge_failure_message(port: int, reason: str) -> str:
     return f"{reason}\n\n{detail}\n\nLog: {LOG_DIR / 'sonora-bridge.log'}"
 
 
-def stop_bridge_process(process) -> None:
-    from sonora_instance import forget_bridge, terminate_tree
-    if process is None:
-        return
-    if process.poll() is None:
-        terminate_tree(process.pid)
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-    forget_bridge()
-
-
 def main() -> int:
-    if "--self-test" in sys.argv[1:] or "--bridge" in sys.argv[1:]:
-        close_boot_splash()
     if "--self-test" in sys.argv[1:]:
         required = ("index.html", "app.js", "styles.css")
         missing = [name for name in required if not (ROOT / name).is_file()]
@@ -688,11 +671,15 @@ def main() -> int:
         return 0
 
     if "--bridge" in sys.argv[1:]:
+        # A child must not import pyi_splash. The GUI process serves the bridge itself.
         try:
             import app_server
             app_server.main()
             return 0
         except Exception as error:
+            import traceback
+            from sonora_instance import append_bridge_log
+            append_bridge_log(f"The bridge process failed: {error}\n{traceback.format_exc()}")
             show_message("Sonora Studio", f"The local Sonora bridge could not start.\n\n{error}", error=True)
             return 1
 
@@ -779,75 +766,41 @@ def main() -> int:
         print(f"Music engine startup failed: {error}")
         show_message("Music engine", f"{error}\n\nSonora will still open so you can edit and export.\n\nLogs: {LOG_DIR}", error=True, parent=status.root)
 
+    from sonora_instance import append_bridge_log, choose_bridge_port, stop_recorded_bridge
+    import app_server
+    status.set_phase("Starting the Sonora engine bridge…", log_name="sonora-bridge.log")
+    status.update()
+    bridge_server = None
     try:
-        bridge_port, bridge = select_bridge_port()
-    except RuntimeError as error:
-        show_message("Sonora startup", str(error), error=True, parent=status.root)
+        append_bridge_log("Starting the in-process bridge.")
+        stop_recorded_bridge()
+        bridge_port = choose_bridge_port(append_bridge_log)
+        os.environ.update(setup_flash_environment(host, bridge_port))
+        os.environ["SONORA_SKIP_ENGINE_AUTOSTART"] = "1"
+        bridge_server = app_server.serve_in_background(bridge_port)
+    except Exception as error:
+        import traceback
+        append_bridge_log(f"The in-process bridge failed: {error}\n{traceback.format_exc()}")
+        show_message("Sonora startup", bridge_failure_message(0, f"The local bridge could not start.\n\n{error}"), error=True, parent=status.root)
+        if bridge_server is not None:
+            bridge_server.shutdown()
+            bridge_server.server_close()
         status.close()
         return 1
     studio_url = f"http://127.0.0.1:{bridge_port}/"
-    env = setup_flash_environment(host, bridge_port)
-    env["SONORA_SKIP_ENGINE_AUTOSTART"] = "1"
-    bridge_process = None
-    if bridge is None:
-        if getattr(sys, "frozen", False):
-            bridge_command = [sys.executable, "--bridge"]
-            bridge_cwd = Path(sys.executable).resolve().parent
-        else:
-            bridge_command = [sys.executable, str(ROOT / "app_server.py")]
-            bridge_cwd = ROOT
-        from sonora_instance import remember_bridge
-        bridge_process = start_logged_process(
-            "sonora-bridge.log",
-            bridge_command,
-            cwd=bridge_cwd,
-            env=env,
-        )
-        remember_bridge(bridge_process.pid, bridge_port)
-        status.set_phase(BRIDGE_PHASE, log_name="sonora-bridge.log")
-        deadline = time.monotonic() + BRIDGE_START_SECONDS
-        while time.monotonic() < deadline:
-            if not status.update():
-                print("Startup window closed while the bridge was starting.")
-                stop_bridge_process(bridge_process)
-                status.close()
-                return 0
-            bridge = get_json(f"http://127.0.0.1:{bridge_port}/api/status")
-            if bridge is not None and int(bridge.get("bridgeVersion", 0) or 0) >= 16:
-                break
-            if bridge_process.poll() is not None:
-                print("The Sonora local bridge stopped during startup.")
-                show_message(
-                    "Sonora startup",
-                    bridge_failure_message(bridge_port, f"The local bridge stopped before it was ready on 127.0.0.1:{bridge_port}."),
-                    error=True,
-                    parent=status.root,
-                )
-                stop_bridge_process(bridge_process)
-                status.close()
-                return 1
-            time.sleep(0.25)
-        else:
-            print(f"The Sonora local bridge did not start on 127.0.0.1:{bridge_port}.")
-            show_message(
-                "Sonora startup",
-                bridge_failure_message(bridge_port, f"The local bridge did not start on 127.0.0.1:{bridge_port} within {BRIDGE_START_SECONDS} seconds."),
-                error=True,
-                parent=status.root,
-            )
-            stop_bridge_process(bridge_process)
-            status.close()
-            return 1
+    bridge = get_json(f"{studio_url}api/status", timeout=20)
     if bridge is None or int(bridge.get("bridgeVersion", 0) or 0) < 16:
+        append_bridge_log(f"The in-process bridge on {studio_url} did not answer /api/status.")
         show_message(
             "Sonora startup",
-            bridge_failure_message(bridge_port, "The Sonora bridge on this port is an older copy. Quit that copy, then open Sonora again."),
+            bridge_failure_message(bridge_port, f"The local bridge did not answer on {studio_url}."),
             error=True,
             parent=status.root,
         )
+        bridge_server.shutdown()
+        bridge_server.server_close()
         status.close()
         return 1
-
     status.close()
     print("Sonora Studio is running locally. Close its window to leave the app.")
     bridge_api = SonoraBridge(bridge_port)
@@ -878,9 +831,9 @@ def main() -> int:
             sonora_runtime.stop_owned_engines()
         except Exception:
             pass
-        from sonora_instance import stop_recorded_bridge
-        stop_bridge_process(bridge_process)
-        stop_recorded_bridge()
+        if bridge_server is not None:
+            bridge_server.shutdown()
+            bridge_server.server_close()
     return 0
 
 

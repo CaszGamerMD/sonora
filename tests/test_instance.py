@@ -50,10 +50,47 @@ def test_dead_bridge_record_is_cleared(monkeypatch, tmp_path):
     assert sonora_instance._read(sonora_instance.BRIDGE_RECORD) == {}
 
 
-def test_bridge_wait_is_long_enough_to_show_the_status_line():
-    import start_sonora
-    assert start_sonora.BRIDGE_START_SECONDS >= 120
-    assert "bridge" in start_sonora.BRIDGE_PHASE.lower()
+def test_choose_port_stops_sonora_and_skips_other_programs(monkeypatch):
+    held = {5174: (60, r"C:\Windows\System32\svchost.exe"), 5175: (50, r"C:\Apps\SonoraStudio.exe")}
+    killed = []
+
+    def port_open(port):
+        return port in held
+
+    def listener(port):
+        return held.get(port)
+
+    def terminate(pid):
+        killed.append(pid)
+        held.pop(5175, None)
+
+    monkeypatch.setattr(sonora_instance, "_port_is_open", port_open)
+    monkeypatch.setattr(sonora_instance, "listener_on_port", listener)
+    monkeypatch.setattr(sonora_instance, "terminate_tree", terminate)
+    notes = []
+    port = sonora_instance.choose_bridge_port(notes.append, ports=(5174, 5175, 5176))
+    assert port == 5175
+    assert killed == [50]
+    assert any("PID 60" in note and "svchost.exe" in note for note in notes)
+
+
+def test_in_process_bridge_answers_status():
+    import http.client
+    import json
+    import app_server
+    server = app_server.serve_in_background(0)
+    try:
+        port = server.server_address[1]
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        connection.request("GET", "/api/status")
+        response = connection.getresponse()
+        payload = json.loads(response.read().decode("utf-8"))
+        connection.close()
+        assert response.status == 200
+        assert int(payload["bridgeVersion"]) >= 16
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_upgrade_removes_the_old_onefile_exe(tmp_path):

@@ -637,23 +637,64 @@ class SonoraHandler(StudioMixin, BaseHTTPRequestHandler):
             return
 
 
+def _bridge_note(message: str) -> None:
+    from sonora_instance import append_bridge_log
+    append_bridge_log(message)
+    print(message, flush=True)
+
+
+def bind_bridge(port: int) -> ThreadingHTTPServer:
+    """Bind the studio HTTP server. The caller serves it, in this process or in the foreground."""
+    _bridge_note(f"Binding the bridge on {HOST}:{port}.")
+    try:
+        server = ThreadingHTTPServer((HOST, port), SonoraHandler)
+    except OSError as error:
+        _bridge_note(f"Bind failed on {HOST}:{port}: {type(error).__name__}: {error}")
+        raise
+    server.daemon_threads = True
+    bound_host, bound_port = server.server_address[:2]
+    _bridge_note(f"Bridge is listening on http://{bound_host}:{bound_port}.")
+    return server
+
+
+def serve_in_background(port: int) -> ThreadingHTTPServer:
+    """Serve the studio API on a daemon thread inside the GUI process."""
+    import traceback
+    server = bind_bridge(port)
+
+    def run() -> None:
+        try:
+            server.serve_forever()
+        except Exception:
+            _bridge_note("The in-process bridge stopped:\n" + traceback.format_exc())
+
+    threading.Thread(target=run, name="sonora-bridge", daemon=True).start()
+    return server
+
+
 def main() -> None:
     import atexit
+    import traceback
     import sonora_runtime
     atexit.register(sonora_runtime.stop_owned_engines)
     # The desktop launcher already starts the engine. A second autostart here
     # raced that one and looked like a double launch.
     if os.environ.get("SONORA_SKIP_ENGINE_AUTOSTART") != "1":
         threading.Thread(target=sonora_runtime.autostart, name="sonora-engine-autostart", daemon=True).start()
-    server = ThreadingHTTPServer((HOST, PORT), SonoraHandler)
-    server.daemon_threads = True
-    print(f"Sonora local studio: http://{HOST}:{PORT}")
-    print(f"Music engine: {active_engine_id()}")
-    print(f"Generated songs are saved to: {OUTPUT_DIR}")
+    try:
+        server = bind_bridge(PORT)
+    except Exception:
+        _bridge_note(traceback.format_exc())
+        raise
+    _bridge_note(f"Music engine: {active_engine_id()}")
+    _bridge_note(f"Generated songs are saved to: {OUTPUT_DIR}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping Sonora local studio.")
+        _bridge_note("Stopping Sonora local studio.")
+    except Exception:
+        _bridge_note(traceback.format_exc())
+        raise
     finally:
         server.server_close()
 
