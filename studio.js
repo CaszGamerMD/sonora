@@ -415,5 +415,11 @@
     fillSongSelects();
     const stage = document.querySelector('.main-content')?.dataset.stage;
     if (stage) window.dispatchEvent(new CustomEvent('sonora-stage', { detail: stage }));
+    fetch('/api/status', { cache: 'no-store' }).then((response) => response.json()).then((status) => {
+      if (!status.pendingAcestepSetup) return;
+      toast('Opening Generate and starting the ACE-Step setup you chose in the installer.');
+      location.hash = '#generate';
+      return enginePost('/api/engines/acestep/setup', {});
+    }).catch(() => {});
   }, 50);
 })();

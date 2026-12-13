@@ -141,6 +141,7 @@ class StudioMixin:
             "aethr": sonora_publish.aethr_key_status(),
             "error": health.get("error") or "",
             "engines": engine_catalog(),
+            "pendingAcestepSetup": bool(read_settings().get("pending_acestep_setup")),
         }
         try:
             import sonora_runtime
@@ -423,6 +424,7 @@ class StudioMixin:
         if payload.get("root"):
             root = Path(str(payload.get("root"))).expanduser()
         job = sonora_runtime.begin_setup(root)
+        write_settings({"pending_acestep_setup": False})
         self.send_json({"ok": True, "job": sonora_runtime._public_job(job)}, 202)
 
     def start_acestep_engine(self) -> None:
