@@ -24,7 +24,7 @@ import sonora_publish
 from sonora_audio import ffmpeg_executable
 from sonora_config import APP_DIR as ROOT, OUTPUT_DIR, read_settings, write_settings
 from sonora_engines import active_engine_id, get_engine
-from sonora_studio import StudioMixin
+from sonora_studio import StudioMixin, start_status_refresher, write_response_body
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("SONORA_PORT", "5174"))
@@ -218,6 +218,13 @@ class SonoraHandler(StudioMixin, BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         print(f"[Sonora] {self.address_string()} {fmt % args}")
 
+    def handle_one_request(self) -> None:
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # The launcher or the page closed the socket while a handler was still writing.
+            return
+
     def send_json(self, payload: dict, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -226,11 +233,7 @@ class SonoraHandler(StudioMixin, BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            # The browser may close its request after timing out while a song finishes.
-            return
+        write_response_body(self, body)
 
     def send_audio_path(self, audio_path: Path) -> None:
         if not audio_path.is_file():
@@ -281,7 +284,8 @@ class SonoraHandler(StudioMixin, BaseHTTPRequestHandler):
                 chunk = audio_file.read(min(1024 * 1024, remaining))
                 if not chunk:
                     break
-                self.wfile.write(chunk)
+                if not write_response_body(self, chunk):
+                    return
                 remaining -= len(chunk)
 
     def send_sample_list(self) -> None:
@@ -411,7 +415,8 @@ class SonoraHandler(StudioMixin, BaseHTTPRequestHandler):
                     chunk = audio_file.read(min(1024 * 1024, remaining))
                     if not chunk:
                         break
-                    self.wfile.write(chunk)
+                    if not write_response_body(self, chunk):
+                        return
                     remaining -= len(chunk)
             return
 
@@ -436,7 +441,7 @@ class SonoraHandler(StudioMixin, BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+        write_response_body(self, body)
 
     def upload_sample(self) -> None:
         temporary_path = None
@@ -669,6 +674,7 @@ def serve_in_background(port: int) -> ThreadingHTTPServer:
             _bridge_note("The in-process bridge stopped:\n" + traceback.format_exc())
 
     threading.Thread(target=run, name="sonora-bridge", daemon=True).start()
+    start_status_refresher()
     return server
 
 
@@ -686,6 +692,7 @@ def main() -> None:
     except Exception:
         _bridge_note(traceback.format_exc())
         raise
+    start_status_refresher()
     _bridge_note(f"Music engine: {active_engine_id()}")
     _bridge_note(f"Generated songs are saved to: {OUTPUT_DIR}")
     try:

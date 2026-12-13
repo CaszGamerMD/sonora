@@ -19,14 +19,218 @@ import sonora_library
 import sonora_publish
 from sonora_audio import DEMUCS_NOTICE, STEM_MODELS
 from sonora_config import USER_DATA_DIR, read_settings, write_settings
-from sonora_engines import EngineError, active_engine_id, build_music_caption, engine_catalog, get_engine
+from sonora_engines import ACESTEP_LIMITS, EngineError, active_engine_id, build_music_caption, engine_catalog, get_engine
 
+BRIDGE_VERSION = 17
+_STATUS_LOCK = threading.Lock()
+_STATUS_REFRESH_LOCK = threading.Lock()
+_STATUS_STATE = {"cache": {}, "logged": False, "started": False}
+_REQUEST_NOTES: set[str] = set()
 ADVANCED_TASKS = {"extract", "lego", "complete"}
 ACE_TRACKS = {
     "vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard",
     "percussion", "strings", "synth", "fx", "brass", "woodwinds",
 }
 ISRC_PATTERN = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
+
+
+def write_response_body(handler, data: bytes) -> bool:
+    """Write a response body. A client that already gave up is not a server failure."""
+    try:
+        handler.wfile.write(data)
+        return True
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        return False
+
+
+def starting_status() -> dict:
+    """Answer before the first engine probe. This read does not touch the engine."""
+    try:
+        pending = bool(read_settings().get("pending_acestep_setup"))
+    except (OSError, ValueError, TypeError):
+        pending = False
+    return {
+        "bridgeVersion": BRIDGE_VERSION,
+        "ok": False,
+        "modelsInitialized": False,
+        "lmInitialized": False,
+        "engine": "",
+        "engineName": "",
+        "model": "",
+        "lmModel": "",
+        "readiness": "starting",
+        "host": "",
+        "models": [],
+        "supportsAnalysis": False,
+        "supportsPolish": False,
+        "supportsSampleReference": False,
+        "supportsAdvancedTasks": False,
+        "advancedTasks": [],
+        "limits": {
+            "captionChars": ACESTEP_LIMITS.caption_chars,
+            "lyricsChars": ACESTEP_LIMITS.lyrics_chars,
+            "combinedChars": ACESTEP_LIMITS.combined_chars,
+        },
+        "stems": {"available": False, "models": list(STEM_MODELS), "device": "cpu", "notice": DEMUCS_NOTICE},
+        "aethr": {"saved": False, "last4": ""},
+        "error": "",
+        "engines": [],
+        "pendingAcestepSetup": pending,
+        "actions": [],
+        "suggestion": "",
+        "job": None,
+        "log": "",
+    }
+
+
+def ping_payload() -> dict:
+    return {"ok": True, "service": "sonora", "bridgeVersion": BRIDGE_VERSION}
+
+
+def cached_status() -> dict:
+    """The last status snapshot. Never probes an engine, model, or port."""
+    with _STATUS_LOCK:
+        current = _STATUS_STATE["cache"]
+    if not current:
+        return starting_status()
+    return current
+
+
+def _timed(timings: list[tuple[str, float]] | None, name: str, fn):
+    started = time.perf_counter()
+    try:
+        return fn()
+    finally:
+        if timings is not None:
+            timings.append((name, time.perf_counter() - started))
+
+
+def build_status_payload(timings: list[tuple[str, float]] | None = None) -> dict:
+    """Collect engine, stem, and runtime details. Call this off the request thread."""
+    engine = _timed(timings, "engine", get_engine)
+
+    def read_health() -> dict:
+        try:
+            return engine.health()
+        except EngineError as error:
+            return {"ok": False, "error": str(error), "engine": engine.id, "engineName": engine.display_name, "models": []}
+
+    health = _timed(timings, "health", read_health)
+    limits = engine.limits
+
+    def read_stems() -> dict:
+        return {
+            "available": sonora_audio.demucs_available(),
+            "models": list(STEM_MODELS),
+            "device": "cpu",
+            "notice": DEMUCS_NOTICE,
+        }
+
+    payload = {
+        "bridgeVersion": BRIDGE_VERSION,
+        "ok": bool(health.get("ok")),
+        "modelsInitialized": bool(health.get("ok")),
+        "lmInitialized": bool(health.get("ok")),
+        "engine": engine.id,
+        "engineName": health.get("engineName") or engine.display_name,
+        "model": health.get("model") or engine.display_name,
+        "lmModel": health.get("lmModel", ""),
+        "readiness": "ready" if health.get("ok") else "offline",
+        "host": health.get("host", ""),
+        "models": health.get("models") or [],
+        "supportsAnalysis": bool(health.get("supportsAnalysis")),
+        "supportsPolish": bool(health.get("supportsPolish")),
+        "supportsSampleReference": bool(health.get("supportsSampleReference")),
+        "supportsAdvancedTasks": bool(health.get("supportsAdvancedTasks")),
+        "advancedTasks": health.get("advancedTasks") or [],
+        "limits": {
+            "captionChars": limits.caption_chars,
+            "lyricsChars": limits.lyrics_chars,
+            "combinedChars": limits.combined_chars,
+        },
+        "stems": _timed(timings, "stems", read_stems),
+        "aethr": _timed(timings, "aethr", sonora_publish.aethr_key_status),
+        "error": health.get("error") or "",
+        "engines": _timed(timings, "catalog", engine_catalog),
+        "pendingAcestepSetup": bool(_timed(timings, "settings", read_settings).get("pending_acestep_setup")),
+    }
+    try:
+        import sonora_runtime
+
+        runtime = _timed(timings, "runtime", sonora_runtime.describe_engines)
+        selected = runtime.get(engine.id) if isinstance(runtime.get(engine.id), dict) else {}
+        if not health.get("ok"):
+            payload["error"] = selected.get("error") or "The music engine isn't running."
+            payload["suggestion"] = runtime.get("suggestion") or ""
+        payload["actions"] = runtime.get("actions") or []
+        payload["job"] = runtime.get("job")
+        payload["log"] = selected.get("log") or ""
+        payload["runtime"] = {
+            "acestep": {key: runtime.get("acestep", {}).get(key) for key in ("installed", "ready", "host", "error", "root")},
+            "flash": {key: runtime.get("flash", {}).get(key) for key in ("installed", "ready", "host", "error", "exe", "downloads")},
+        }
+    except Exception:
+        payload.setdefault("actions", [])
+    return payload
+
+
+def _log_status_timings(timings: list[tuple[str, float]], total: float, *, failed: str = "") -> None:
+    slow = bool(failed) or total >= 1 or any(elapsed >= 0.5 for _, elapsed in timings)
+    if _STATUS_STATE["logged"] and not slow:
+        return
+    _STATUS_STATE["logged"] = True
+    detail = ", ".join(f"{name} {elapsed:.2f}s" for name, elapsed in timings) or "no phase finished"
+    from sonora_instance import append_bridge_log
+    if failed:
+        append_bridge_log(f"Status refresh failed after {total:.2f}s ({detail}): {failed}")
+        return
+    append_bridge_log(f"Status refresh took {detail} (total {total:.2f}s).")
+
+
+def refresh_status_cache() -> dict:
+    """Rebuild the status snapshot away from the request thread."""
+    timings: list[tuple[str, float]] = []
+    started = time.perf_counter()
+    try:
+        payload = build_status_payload(timings)
+    except Exception as error:
+        import traceback
+        _log_status_timings(timings, time.perf_counter() - started, failed=f"{type(error).__name__}: {error}\n{traceback.format_exc()}")
+        return cached_status()
+    if _STATUS_STATE.get("hold"):
+        return cached_status()
+    with _STATUS_LOCK:
+        _STATUS_STATE["cache"] = payload
+    _log_status_timings(timings, time.perf_counter() - started)
+    return payload
+
+
+def start_status_refresher() -> None:
+    """Keep /api/status warm so a request never waits on the engine."""
+    with _STATUS_REFRESH_LOCK:
+        if _STATUS_STATE["started"]:
+            return
+        _STATUS_STATE["started"] = True
+
+    def loop() -> None:
+        while True:
+            refresh_status_cache()
+            time.sleep(2)
+
+    threading.Thread(target=loop, name="sonora-status", daemon=True).start()
+
+
+def note_bridge_request(path: str, elapsed: float) -> None:
+    first = path not in _REQUEST_NOTES
+    if first:
+        _REQUEST_NOTES.add(path)
+    if not first and elapsed < 0.25:
+        return
+    try:
+        from sonora_instance import append_bridge_log
+        append_bridge_log(f"{path} responded in {elapsed:.3f}s.")
+    except Exception:
+        return
 
 
 def _bridge_error(message: str, status: int = 400):
@@ -104,62 +308,7 @@ class StudioMixin:
         return payload
 
     def status_payload(self) -> dict:
-        engine = get_engine()
-        try:
-            health = engine.health()
-        except EngineError as error:
-            health = {"ok": False, "error": str(error), "engine": engine.id, "engineName": engine.display_name, "models": []}
-        limits = engine.limits
-        payload = {
-            "bridgeVersion": 17,
-            "ok": bool(health.get("ok")),
-            "modelsInitialized": bool(health.get("ok")),
-            "lmInitialized": bool(health.get("ok")),
-            "engine": engine.id,
-            "engineName": health.get("engineName") or engine.display_name,
-            "model": health.get("model") or engine.display_name,
-            "lmModel": health.get("lmModel", ""),
-            "readiness": "ready" if health.get("ok") else "offline",
-            "host": health.get("host", ""),
-            "models": health.get("models") or [],
-            "supportsAnalysis": bool(health.get("supportsAnalysis")),
-            "supportsPolish": bool(health.get("supportsPolish")),
-            "supportsSampleReference": bool(health.get("supportsSampleReference")),
-            "supportsAdvancedTasks": bool(health.get("supportsAdvancedTasks")),
-            "advancedTasks": health.get("advancedTasks") or [],
-            "limits": {
-                "captionChars": limits.caption_chars,
-                "lyricsChars": limits.lyrics_chars,
-                "combinedChars": limits.combined_chars,
-            },
-            "stems": {
-                "available": sonora_audio.demucs_available(),
-                "models": list(STEM_MODELS),
-                "device": "cpu",
-                "notice": DEMUCS_NOTICE,
-            },
-            "aethr": sonora_publish.aethr_key_status(),
-            "error": health.get("error") or "",
-            "engines": engine_catalog(),
-            "pendingAcestepSetup": bool(read_settings().get("pending_acestep_setup")),
-        }
-        try:
-            import sonora_runtime
-            runtime = sonora_runtime.describe_engines()
-            selected = runtime.get(engine.id) if isinstance(runtime.get(engine.id), dict) else {}
-            if not health.get("ok"):
-                payload["error"] = selected.get("error") or "The music engine isn't running."
-                payload["suggestion"] = runtime.get("suggestion") or ""
-            payload["actions"] = runtime.get("actions") or []
-            payload["job"] = runtime.get("job")
-            payload["log"] = selected.get("log") or ""
-            payload["runtime"] = {
-                "acestep": {key: runtime.get("acestep", {}).get(key) for key in ("installed", "ready", "host", "error", "root")},
-                "flash": {key: runtime.get("flash", {}).get(key) for key in ("installed", "ready", "host", "error", "exe", "downloads")},
-            }
-        except Exception:
-            payload.setdefault("actions", [])
-        return payload
+        return build_status_payload()
 
     def try_get(self, parsed) -> bool:
         path = parsed.path
@@ -169,8 +318,15 @@ class StudioMixin:
             except OSError as error:
                 self.send_json({"error": f"Couldn't read the Sonora music folder: {error}"}, 500)
             return True
+        if path == "/api/ping":
+            started = time.perf_counter()
+            self.send_json(ping_payload())
+            note_bridge_request(path, time.perf_counter() - started)
+            return True
         if path == "/api/status":
-            self.send_json(self.status_payload())
+            started = time.perf_counter()
+            self.send_json(cached_status())
+            note_bridge_request(path, time.perf_counter() - started)
             return True
         if path == "/api/engines":
             self.send_json({"active": active_engine_id(), "engines": engine_catalog()})
@@ -204,7 +360,7 @@ class StudioMixin:
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-            self.wfile.write(body)
+            write_response_body(self, body)
             return True
         if path.startswith("/api/tasks/"):
             self.send_generation_task(urllib.parse.unquote(path.removeprefix("/api/tasks/")))
@@ -292,7 +448,7 @@ class StudioMixin:
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+        write_response_body(self, body)
 
     def try_delete(self, route: str) -> bool:
         if not route.startswith("/api/audio/"):

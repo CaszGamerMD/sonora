@@ -77,20 +77,230 @@ def test_choose_port_stops_sonora_and_skips_other_programs(monkeypatch):
 def test_in_process_bridge_answers_status():
     import http.client
     import json
+    import time
     import app_server
     server = app_server.serve_in_background(0)
     try:
         port = server.server_address[1]
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        started = time.perf_counter()
+        connection.request("GET", "/api/ping")
+        response = connection.getresponse()
+        ping = json.loads(response.read().decode("utf-8"))
+        connection.close()
+        assert time.perf_counter() - started < 2
+        assert response.status == 200
+        assert int(ping["bridgeVersion"]) >= 16
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        started = time.perf_counter()
         connection.request("GET", "/api/status")
         response = connection.getresponse()
         payload = json.loads(response.read().decode("utf-8"))
         connection.close()
+        assert time.perf_counter() - started < 2
         assert response.status == 200
         assert int(payload["bridgeVersion"]) >= 16
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_status_request_does_not_wait_for_a_blocked_refresh():
+    import http.client
+    import json
+    import threading
+    import time
+    from http.server import ThreadingHTTPServer
+
+    import sonora_studio
+    from app_server import SonoraHandler
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    def blocked(timings=None):
+        if threading.current_thread().name not in {"sonora-status", "test-refresh"}:
+            raise AssertionError(f"status was built on {threading.current_thread().name}")
+        entered.set()
+        release.wait(5)
+        return {"bridgeVersion": 17, "ok": False, "readiness": "offline", "engine": "background"}
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), SonoraHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    original = sonora_studio.build_status_payload
+    sonora_studio._STATUS_STATE["hold"] = True
+    sonora_studio.build_status_payload = blocked
+    try:
+        with sonora_studio._STATUS_LOCK:
+            sonora_studio._STATUS_STATE["cache"] = {}
+        threading.Thread(target=sonora_studio.refresh_status_cache, name="test-refresh", daemon=True).start()
+        assert entered.wait(2)
+        with sonora_studio._STATUS_LOCK:
+            sonora_studio._STATUS_STATE["cache"] = {}
+        port = httpd.server_address[1]
+        started = time.perf_counter()
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        connection.request("GET", "/api/ping")
+        response = connection.getresponse()
+        ping = json.loads(response.read().decode("utf-8"))
+        connection.close()
+        assert response.status == 200
+        assert ping["bridgeVersion"] == 17
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        connection.request("GET", "/api/status")
+        response = connection.getresponse()
+        payload = json.loads(response.read().decode("utf-8"))
+        connection.close()
+        assert time.perf_counter() - started < 1
+        assert response.status == 200
+        assert payload["readiness"] == "starting"
+        assert payload["bridgeVersion"] == 17
+    finally:
+        release.set()
+        sonora_studio._STATUS_STATE["hold"] = False
+        sonora_studio.build_status_payload = original
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_status_refresh_logs_phase_timings(monkeypatch):
+    import sonora_audio
+    import sonora_runtime
+    import sonora_studio
+    from sonora_engines import ACESTEP_LIMITS
+
+    notes = []
+    monkeypatch.setattr("sonora_instance.append_bridge_log", notes.append)
+
+    class Engine:
+        id = "acestep"
+        display_name = "ACE-Step 1.5"
+        limits = ACESTEP_LIMITS
+
+        def health(self):
+            return {"ok": False, "error": "offline", "engineName": self.display_name, "models": []}
+
+    monkeypatch.setattr(sonora_studio, "get_engine", lambda engine_id=None: Engine())
+    monkeypatch.setattr(sonora_audio, "demucs_available", lambda: False)
+    monkeypatch.setattr(sonora_runtime, "describe_engines", lambda: {
+        "acestep": {"error": "ACE-Step isn't running.", "log": ""},
+        "flash": {},
+        "actions": [],
+        "suggestion": "",
+        "job": None,
+    })
+    sonora_studio._STATUS_STATE["logged"] = False
+    payload = sonora_studio.refresh_status_cache()
+    text = "\n".join(notes)
+    assert payload["readiness"] == "offline"
+    assert payload["bridgeVersion"] == 17
+    for name in ("health", "stems", "runtime", "total"):
+        assert name in text
+
+
+def test_disconnected_client_does_not_escape(monkeypatch):
+    from http.server import BaseHTTPRequestHandler
+
+    import sonora_studio
+    from app_server import SonoraHandler
+
+    class Closed:
+        def write(self, data):
+            raise ConnectionResetError(10054, "forcibly closed")
+
+    class Handler:
+        wfile = Closed()
+
+    assert sonora_studio.write_response_body(Handler(), b"{}") is False
+
+    def explode(self):
+        raise BrokenPipeError("pipe")
+
+    monkeypatch.setattr(BaseHTTPRequestHandler, "handle_one_request", explode)
+    handler = SonoraHandler.__new__(SonoraHandler)
+    handler.handle_one_request()
+
+
+def test_bridge_wait_keeps_the_window_alive_past_twenty_seconds(monkeypatch):
+    import start_sonora
+
+    clock = {"now": 1000.0}
+    notes = []
+    monkeypatch.setattr(start_sonora.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(start_sonora.time, "sleep", lambda seconds: clock.__setitem__("now", clock["now"] + seconds))
+    monkeypatch.setattr("sonora_instance.append_bridge_log", notes.append)
+
+    class Window:
+        def __init__(self):
+            self.updates = 0
+            self.cancelled = False
+
+        def set_phase(self, step, log_name=""):
+            assert "bridge" in step.lower()
+
+        def update(self):
+            self.updates += 1
+            return True
+
+    def get_json(url, timeout=2.0):
+        assert url.endswith("/api/ping")
+        assert timeout <= 0.5
+        if clock["now"] < 1025:
+            return None
+        return {"ok": True, "bridgeVersion": 17, "service": "sonora"}
+
+    monkeypatch.setattr(start_sonora, "get_json", get_json)
+    window = Window()
+    result = start_sonora.wait_for_bridge("http://127.0.0.1:5175/", window, timeout=120)
+    assert result["bridgeVersion"] == 17
+    assert clock["now"] >= 1025
+    assert window.updates > 1
+    assert any("/api/ping" in note for note in notes)
+
+
+def test_bridge_wait_uses_the_full_timeout(monkeypatch):
+    import start_sonora
+
+    clock = {"now": 500.0}
+    monkeypatch.setattr(start_sonora.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(start_sonora.time, "sleep", lambda seconds: clock.__setitem__("now", clock["now"] + seconds))
+    monkeypatch.setattr("sonora_instance.append_bridge_log", lambda message: None)
+    monkeypatch.setattr(start_sonora, "get_json", lambda url, timeout=2.0: None)
+
+    class Window:
+        cancelled = False
+
+        def set_phase(self, step, log_name=""):
+            return None
+
+        def update(self):
+            return True
+
+    assert start_sonora.wait_for_bridge("http://127.0.0.1:5175", Window(), timeout=120) is None
+    assert clock["now"] >= 620
+
+
+def test_bridge_wait_stops_when_the_window_closes(monkeypatch):
+    import start_sonora
+
+    clock = {"now": 10.0}
+    monkeypatch.setattr(start_sonora.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(start_sonora.time, "sleep", lambda seconds: clock.__setitem__("now", clock["now"] + seconds))
+    monkeypatch.setattr("sonora_instance.append_bridge_log", lambda message: None)
+    monkeypatch.setattr(start_sonora, "get_json", lambda url, timeout=2.0: None)
+
+    class Window:
+        cancelled = True
+
+        def set_phase(self, step, log_name=""):
+            return None
+
+        def update(self):
+            return False
+
+    assert start_sonora.wait_for_bridge("http://127.0.0.1:5175/", Window(), timeout=120) is None
+    assert clock["now"] < 20
 
 
 def test_upgrade_removes_the_old_onefile_exe(tmp_path):
