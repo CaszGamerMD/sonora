@@ -22,7 +22,7 @@ a = Analysis(
     [str(root / "sonora_installer.py")],
     pathex=[str(root)],
     binaries=[],
-    datas=[(str(app_exe), "."), *ffmpeg_payload_files],
+    datas=[(str(app_exe), "."), (str(root / "LICENSES" / "THIRD_PARTY.md"), "LICENSES"), *ffmpeg_payload_files],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

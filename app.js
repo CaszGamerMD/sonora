@@ -49,6 +49,8 @@
   const volumeValue = $('#volume-value');
   const volumeStorageKey = 'sonora-playback-volume-v1';
   let lastAudibleVolume = 0.8;
+  let engineSupportsReference = false;
+  let engineStatus = null;
   const generateButton = $('#render-button');
   const contentMain = $('.main-content');
 
@@ -537,13 +539,16 @@
 
   function updateSampleBlendState() {
     const available = sampleLibrary.some((sample) => selectedSampleIds.has(sample.id));
-    $('#sample-reference-enabled').checked = false;
-    $('#sample-reference-enabled').disabled = true;
+    const referenceWrap = $('#sample-reference-wrap');
+    if (referenceWrap) referenceWrap.hidden = !engineSupportsReference;
+    const reference = $('#sample-reference-enabled');
+    reference.disabled = !engineSupportsReference || !available;
+    if (!engineSupportsReference) reference.checked = false;
     $('#sample-blend-enabled').disabled = !available;
     $('#sample-blend-options').hidden = !$('#sample-blend-enabled').checked || !available;
     $('#sample-beat-spacing-wrap').hidden = $('#sample-blend-mode').value !== 'repeat';
     const selectedCount = sampleLibrary.filter((sample) => selectedSampleIds.has(sample.id)).length;
-    $('#reference-meta').textContent = available ? `${selectedCount} local sample${selectedCount === 1 ? '' : 's'} selected. Blend into the finished song if desired; sample-as-reference is not supported.` : 'Import sounds to save and edit locally. ACE Music Flash cannot use a sample as a generation reference; optional blending is applied after generation.';
+    $('#reference-meta').textContent = available ? `${selectedCount} local sample${selectedCount === 1 ? '' : 's'} selected. Blend them after generation, or use one as an ACE-Step reference when that engine is active.` : 'Import sounds to save and edit locally. Sample blending is applied after generation.';
     $('#reference-meta').classList.toggle('has-file', available);
   }
 
@@ -888,7 +893,7 @@
     button.textContent = 'Polishing with the local model…';
     preview.hidden = false;
     preview.className = 'polish-preview';
-    preview.textContent = 'Prompt polishing is not supported by ACE Music Flash. Your manually entered direction is sent directly.';
+    preview.textContent = 'Polishing your brief on this computer…';
     try {
       const response = await fetch('/api/polish', {
         method: 'POST',
@@ -1105,33 +1110,41 @@
     $('#generation-status-title').textContent = title;
   }
 
+  const stageNames = { write: 'Write', generate: 'Generate', edit: 'Edit', release: 'Release', library: 'Library', about: 'Licenses' };
+  function stageFromHash() {
+    const name = (location.hash || '#write').slice(1);
+    return stageNames[name] ? name : 'write';
+  }
   function setActiveView(view) {
-    const library = view === 'library';
-    contentMain.classList.toggle('library-view', library);
-    $('#library').hidden = !library;
-    $$('[data-view]').forEach((link) => {
-      const active = link.dataset.view === (library ? 'library' : 'create');
+    const stage = stageNames[view] ? view : 'write';
+    contentMain.dataset.stage = stage;
+    contentMain.classList.toggle('library-view', stage === 'library');
+    $$('[data-stage]').forEach((link) => {
+      if (!link.matches('a,button')) return;
+      const active = link.dataset.stage === stage;
       link.classList.toggle('active', active);
       if (active) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
     });
     const crumb = $('.breadcrumb b');
-    crumb.textContent = library ? 'Library & Player' : 'New song';
-    if (library) refreshLibrary();
+    crumb.textContent = stageNames[stage];
+    if (stage === 'library') refreshLibrary();
+    window.SonoraStudio?.onStage?.(stage);
   }
 
   async function checkLocalStudio() {
     try {
       const response = await fetch('/api/status', { cache: 'no-store' });
       const status = await response.json();
+      applyEngineStatus(status);
+      if (status.bridgeVersion && status.bridgeVersion < 16) {
+        setNotice('Restart Sonora.', 'This page is newer than the local bridge. Close Sonora and open it again.');
+        return;
+      }
       if (status.ok && status.modelsInitialized) {
-        if (status.bridgeVersion < 14) {
-          setNotice('Restart the local studio.', 'Close the old launcher and run start-sonora.bat again to load the persistent sample library, sample editing, audio analysis, and expanded music controls.');
-          return;
-        }
-        setStatusNotice('Local desktop studio ready.', `${status.model || 'ACE Music v1 Flash'} · ${status.lmModel || 'language model'} · Running only on this computer.`);
+        setStatusNotice('Local studio ready.', `${status.engineName || status.model || 'Music engine'} · Running only on this computer.`);
       } else {
-        setStatusNotice('Start your local studio.', status.error || 'Double-click start-sonora.bat, then refresh this page.');
+        setStatusNotice('Engine not connected.', status.error || 'The studio is open. Connect ACE-Step on the Generate page, or point Flash at a copy you installed.');
       }
     } catch {
       setStatusNotice('Local studio isn’t connected.', 'Close this window and launch Sonora using start-sonora.bat.');
@@ -1212,7 +1225,7 @@
   async function pollGeneration(taskId, startedAt) {
     if (activeTaskId !== taskId) return;
     if (Date.now() - startedAt > 30 * 60 * 1000) {
-      generationFailed('This generation took longer than expected. Check that the local ACE Music Flash server is still running, then try again.');
+      generationFailed('This generation took longer than expected. Check that the local music engine is still running, then try again.');
       return;
     }
     try {
@@ -1224,7 +1237,7 @@
         return;
       }
       if (result.status === 'failed') {
-        generationFailed(result.error || 'ACE Music Flash couldn’t finish this song. Try a shorter length or simpler style.');
+        generationFailed(result.error || 'The music engine couldn’t finish this song. Try a shorter length or a simpler direction.');
         return;
       }
       setGenerationProgress(result.progressText || result.stage || 'Composing music and vocals…', result.progress);
@@ -1325,7 +1338,7 @@
       generateButton.textContent = requestedTakes > 1 ? `Composing ${requestedTakes} takes on this computer…` : 'Composing on this computer…';
       pollGeneration(result.taskId, Date.now());
     } catch (error) {
-      generationFailed(error.message || 'Could not reach the local ACE Music Flash studio.');
+      generationFailed(error.message || 'Could not reach the local music engine.');
     }
   }
 
@@ -1362,14 +1375,16 @@
       link.textContent = '↓ Download MP3';
     }
   });
-  $$('[data-view]').forEach((link) => link.addEventListener('click', (event) => {
+  document.addEventListener('click', (event) => {
+    const link = event.target.closest('a[data-stage]');
+    if (!link) return;
     event.preventDefault();
-    const view = link.dataset.view;
+    const view = link.dataset.stage;
     setActiveView(view);
-    history.replaceState(null, '', view === 'library' ? '#library' : '#create');
-  }));
-  window.addEventListener('hashchange', () => setActiveView(location.hash === '#library' ? 'library' : 'create'));
-  setActiveView(location.hash === '#library' ? 'library' : 'create');
+    history.replaceState(null, '', `#${view}`);
+  });
+  window.addEventListener('hashchange', () => setActiveView(stageFromHash()));
+  setActiveView(stageFromHash());
 
   function escapeHtml(value) {
     return String(value).replace(/[&<>\"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;' })[char]);
@@ -1423,7 +1438,8 @@
     $('#track-list').innerHTML = tracks.length ? tracks.map((track) => {
       const active = track.filename === currentFilename;
       const date = new Date(track.modified * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-      return `<article class="library-track${active ? ' playing' : ''}" data-track="${escapeHtml(track.filename)}"><button class="library-play" data-play="${escapeHtml(track.filename)}" aria-label="Play ${escapeHtml(track.title)}">${active && !audio.paused ? 'Ⅱ' : '▶'}</button><div class="library-track-info"><b title="${escapeHtml(track.title)}">${escapeHtml(track.title)}</b><small>${date} · ${(track.size / (1024 * 1024)).toFixed(1)} MB</small></div><select class="playlist-assignment" aria-label="Add ${escapeHtml(track.title)} to playlist">${selector}</select></article>`;
+      const artist = track.artist ? `${escapeHtml(track.artist)} · ` : '';
+      return `<article class="library-track${active ? ' playing' : ''}" data-track="${escapeHtml(track.filename)}"><button class="library-play" data-play="${escapeHtml(track.filename)}" aria-label="Play ${escapeHtml(track.title)}">${active && !audio.paused ? 'Ⅱ' : '▶'}</button><div class="library-track-info"><b title="${escapeHtml(track.title)}">${escapeHtml(track.title)}</b><small>${artist}${date} · ${(track.size / (1024 * 1024)).toFixed(1)} MB</small></div><select class="playlist-assignment" aria-label="Add ${escapeHtml(track.title)} to playlist">${selector}</select><button class="library-delete" type="button" data-delete-song="${escapeHtml(track.filename)}" aria-label="Delete ${escapeHtml(track.title)}">×</button></article>`;
     }).join('') : `<p class="library-empty">${selectedPlaylist === 'all' ? 'No songs found yet. Generate a song, or add audio files to your Music\\Sonora folder and refresh.' : 'This playlist is empty. Add tracks using the menu beside a song.'}</p>`;
     const sourceKey = tracks.map((track) => track.filename).join('\\u0000');
     if (sourceKey !== queueSourceKey || queueShuffleState !== shuffleEnabled) updateQueue(tracks);
@@ -1444,6 +1460,7 @@
       if (!response.ok) throw new Error(result.error || 'Could not load the music folder.');
       libraryTracks = result.tracks || [];
       renderLibrary();
+      window.dispatchEvent(new CustomEvent('sonora-library'));
       if (!libraryTracks.length) $('#recent-list').innerHTML = '<p class="sidebar-empty">No saved songs yet.</p>';
       else $('#recent-list').innerHTML = libraryTracks.slice(0, 4).map((track) => `<button class="recent-item" data-play="${escapeHtml(track.filename)}"><span class="mini-cover cover-one">♫</span><span><b>${escapeHtml(track.title)}</b><small>Saved song · ${new Date(track.modified * 1000).toLocaleDateString()}</small></span></button>`).join('');
     } catch (error) {
@@ -1605,11 +1622,50 @@
   } catch {
     setPlaybackVolume(0.8, false);
   }
+  async function cancelGeneration() {
+    if (!activeTaskId) return;
+    const taskId = activeTaskId;
+    try {
+      await fetch(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    } catch { /* The next poll still stops if the bridge marked the task cancelled. */ }
+    activeTaskId = null;
+    clearTimeout(pollTimer);
+    $('#cancel-generation').hidden = true;
+    generateButton.disabled = false;
+    generateButton.innerHTML = '<span class="render-spark">✦</span> Generate my song <span class="render-arrow">↗</span>';
+    setGenerationVisible(false);
+    setStatusNotice('Generation cancelled.', 'The take was not saved.', 'error');
+    toast('Generation cancelled.');
+  }
+  function applyEngineStatus(status) {
+    engineStatus = status;
+    engineSupportsReference = Boolean(status.supportsSampleReference);
+    const polish = $('#polish-prompt');
+    if (polish) {
+      polish.disabled = !status.supportsPolish;
+      polish.textContent = status.supportsPolish ? 'Polish my music brief locally' : `Prompt polishing isn’t available on ${status.engineName || 'this engine'}`;
+    }
+    const badge = $('#engine-badge');
+    if (badge) badge.textContent = status.engineName || 'Local studio';
+    const select = $('#engine-select');
+    if (select && status.engine && select.value !== status.engine) select.value = status.engine;
+    const advanced = $('#advanced-tasks');
+    if (advanced) advanced.hidden = !status.supportsAdvancedTasks;
+    updateSampleBlendState();
+    if (status.limits) {
+      const captionLimit = status.limits.combinedChars || status.limits.captionChars || 4000;
+      $('#direction-count').textContent = `${styleNotes.value.length.toLocaleString()} / ${Number(captionLimit).toLocaleString()}`;
+    }
+  }
+  $('#cancel-generation').addEventListener('click', cancelGeneration);
+  const originalSetVisible = setGenerationVisible;
+  setGenerationVisible = (visible, title) => {
+    originalSetVisible(visible, title);
+    $('#cancel-generation').hidden = !visible || !activeTaskId;
+  };
   refreshLibrary();
   refreshSampleLibrary();
   checkLocalStudio();
-  $('#share-button').addEventListener('click', () => toast('Thanks for helping shape the studio!'));
-  $('#footer-feedback').addEventListener('click', (event) => { event.preventDefault(); toast('Thanks for helping shape the studio!'); });
   function clearComposer() {
     clearTimeout(debounceSave.timer);
     invalidatePolish();
@@ -1659,5 +1715,40 @@
 
   $('#clear-all').addEventListener('click', clearComposer);
   $('.tiny-plus').addEventListener('click', clearComposer);
+  $('#track-list').addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-delete-song]');
+    if (!button) return;
+    event.stopPropagation();
+    const filename = button.dataset.deleteSong;
+    const track = libraryTracks.find((item) => item.filename === filename);
+    if (!track || !window.confirm(`Delete “${track.title}” from this PC? This removes the audio file.`)) return;
+    try {
+      const response = await fetch(`/api/audio/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Could not delete this song.');
+      if (currentFilename === filename) {
+        audio.pause();
+        audio.removeAttribute('src');
+        currentFilename = null;
+      }
+      playlists.forEach((playlist) => { playlist.tracks = playlist.tracks.filter((item) => item !== filename); });
+      persistPlaylists();
+      await refreshLibrary();
+      toast(`Deleted ${track.title}.`);
+    } catch (error) {
+      toast(error.message || 'Could not delete this song.');
+    }
+  });
 
+  window.SonoraStudio = {
+    get tracks() { return libraryTracks; },
+    get currentFilename() { return currentFilename || audio.dataset.downloadName || ''; },
+    toast,
+    refreshLibrary,
+    escapeHtml,
+    status: () => engineStatus,
+    onStage(stage) {
+      if (stage === 'edit' || stage === 'release' || stage === 'about') window.dispatchEvent(new CustomEvent('sonora-stage', { detail: stage }));
+    },
+  };
 })();

@@ -1,0 +1,5 @@
+# CPU wheels so stem separation does not install a CUDA build beside the generator.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torchaudio
+demucs>=4.0

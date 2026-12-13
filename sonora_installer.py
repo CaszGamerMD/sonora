@@ -194,6 +194,12 @@ def save_settings(flash_install_dir: Path, models_dir: Path, output_dir: Path, *
 
 
 def install_flash_cli(target_dir: Path, emit, cancelled: threading.Event) -> Path:
+    """Disabled. Sonora must not download ACE Music Flash."""
+    raise RuntimeError(
+        "Sonora does not download ACE Music Flash. Install the official CLI yourself "
+        "and choose it in the Generate page if you want that engine."
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
     target_dir.mkdir(parents=True, exist_ok=True)
     executable = target_dir / "acemusic.exe"
     if executable.is_file():
@@ -404,7 +410,7 @@ def install_worker(app_target: Path, flash_target: Path, model_target: Path, out
     try:
         APP_DATA.mkdir(parents=True, exist_ok=True)
         install_webview2_runtime(events.put, cancelled)
-        install_flash_cli(flash_target, events.put, cancelled)
+        events.put(("status", "ACE Music Flash is not part of this installer. Install it yourself only if you choose that engine."))
         app_target.mkdir(parents=True, exist_ok=True)
         existing_app = app_target / "SonoraStudio.exe"
         if existing_app.exists() and (not existing_app.is_file() or not os.access(existing_app, os.W_OK)):
@@ -432,10 +438,15 @@ def install_worker(app_target: Path, flash_target: Path, model_target: Path, out
             if target_licenses.exists():
                 shutil.rmtree(target_licenses)
             shutil.copytree(bundled_licenses, target_licenses)
+            notice = bundle_root / "LICENSES" / "THIRD_PARTY.md"
+            if notice.is_file():
+                notice_dir = app_target / "LICENSES"
+                notice_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(notice, notice_dir / "THIRD_PARTY.md")
         finally:
             temporary_app.unlink(missing_ok=True)
         output_target.mkdir(parents=True, exist_ok=True)
-        save_settings(flash_target, model_target, output_target, license_accepted=license_accepted)
+        save_settings(flash_target, model_target, output_target, license_accepted=False)
         write_uninstaller(app_target, app_path, desktop=desktop)
         create_shortcuts(app_path, app_target, desktop=desktop)
         events.put(("complete", str(app_path)))
@@ -476,9 +487,8 @@ class Installer:
         self.flash_var = tk.StringVar(value=existing_config.get("flash_install_dir", str(FLASH_DEFAULT)))
         self.models_var = tk.StringVar(value=existing_config.get("flash_models_dir", str(MODEL_DEFAULT)))
         self.output_var = tk.StringVar(value=existing_config.get("output_dir", str(OUTPUT_DEFAULT)))
-        self.license_var = tk.BooleanVar(value=False)
         self.desktop_var = tk.BooleanVar(value=True)
-        self.status_var = tk.StringVar(value="Ready to install. First launch downloads about 13 GB of model files, plus the inference environment and cache.")
+        self.status_var = tk.StringVar(value="Ready to install. This setup does not download ACE Music Flash, ACE-Step, or stem-model weights.")
         self._build()
         self.root.after(150, self._poll)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
@@ -490,29 +500,18 @@ class Installer:
         ttk.Label(body, text="Sonora Studio", font=("Segoe UI", 19, "bold")).pack(anchor="w")
         ttk.Label(
             body,
-            text="Installs Sonora Studio and the official ACE Music Flash command-line runtime. Music generation and audio processing stay on this PC. First launch downloads about 13 GB of model files, plus the local inference environment and cache.",
+            text="Installs Sonora Studio, its LGPL FFmpeg runtime, and license notices. It does not download ACE-Step, ACE Music Flash, or Demucs weights. Generation works after you run an engine yourself. ACE-Step 1.5 is the default. Flash is optional and stays your install.",
             wraplength=640,
             justify="left",
         ).pack(anchor="w", pady=(5, 12))
         self._path_row(body, "App folder", self.app_var)
-        self._path_row(body, "Flash runtime", self.flash_var)
-        self._path_row(body, "Flash models", self.models_var)
         self._path_row(body, "Songs and samples", self.output_var)
-        consent = ttk.Checkbutton(
-            body,
-            text="I accept the ACE Music v1 Flash Community License Agreement for local use.",
-            variable=self.license_var,
-        )
-        consent.pack(anchor="w", pady=(9, 2))
-        terms_link = tk.Label(body, text="Read the model agreement", fg="#2563eb", cursor="hand2", font=("Segoe UI", 9, "underline"))
-        terms_link.pack(anchor="w", padx=(24, 0))
+        ttk.Label(body, text="Optional: record an ACE Music Flash install you already have. Sonora will not download it.", wraplength=640).pack(anchor="w", pady=(8, 2))
+        self._path_row(body, "Flash CLI (optional)", self.flash_var)
+        self._path_row(body, "Flash models (optional)", self.models_var)
+        terms_link = tk.Label(body, text="ACE Music Flash Community License (only if you install Flash yourself)", fg="#2563eb", cursor="hand2", font=("Segoe UI", 9, "underline"))
+        terms_link.pack(anchor="w", pady=(6, 2))
         terms_link.bind("<Button-1>", lambda _event: webbrowser.open(FLASH_LICENSE_URL))
-        ttk.Label(
-            body,
-            text="This license does not grant rights to distribute the model weights or offer the generation app to others.",
-            wraplength=640,
-            justify="left",
-        ).pack(anchor="w", padx=(24, 0), pady=(2, 4))
         ttk.Checkbutton(body, text="Create a desktop shortcut", variable=self.desktop_var).pack(anchor="w", pady=(2, 5))
         self.status_label = ttk.Label(body, textvariable=self.status_var, wraplength=640, justify="left")
         self.status_label.pack(anchor="w", pady=(2, 6))
@@ -537,10 +536,6 @@ class Installer:
 
     def _start_install(self):
         if self.installing:
-            return
-        if not self.license_var.get():
-            from tkinter import messagebox
-            messagebox.showerror("Model license acknowledgement required", "Read the ACE Music v1 Flash Community License Agreement and check the local-use acceptance box before installing.", parent=self.root)
             return
         app_target = Path(self.app_var.get()).expanduser()
         flash_target = Path(self.flash_var.get()).expanduser()
@@ -607,7 +602,7 @@ class Installer:
                     self.progress.configure(mode="determinate", value=100)
                     self.status_var.set("Installation complete. First launch downloads ACE Music's local inference environment and model weights if needed.")
                     from tkinter import messagebox
-                    messagebox.showinfo("Sonora Studio installed", f"Sonora Studio is installed.\n\n{event[1]}\n\nThe Microsoft WebView2 Runtime has been checked or installed. Start Sonora from your desktop or Start menu. First launch needs internet, about 13 GB free for model files, and additional space for the inference environment and download cache. Your existing ACE-Step folders were not modified.\n\nThis installer does not grant rights to distribute ACE Music weights or offer Sonora with generation to others.\n\nIf the app fails to open, check %LOCALAPPDATA%\\Sonora Studio\\logs\\launcher.log.", parent=self.root)
+                    messagebox.showinfo("Sonora Studio installed", f"Sonora Studio is installed.\n\n{event[1]}\n\nThe Microsoft WebView2 Runtime has been checked or installed. Start Sonora from your desktop or Start menu. This installer did not download ACE-Step, ACE Music Flash, or stem weights. Point Generate at an ACE-Step API you run, or at a Flash service you installed yourself.\n\nIf the app fails to open, check %LOCALAPPDATA%\\Sonora Studio\\logs\\launcher.log.", parent=self.root)
                     self.root.destroy()
                     return
         except queue.Empty:
