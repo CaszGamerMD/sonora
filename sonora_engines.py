@@ -17,9 +17,30 @@ from sonora_config import read_settings
 
 
 class EngineError(Exception):
-    def __init__(self, message: str, status: int = 502):
+    def __init__(self, message: str, status: int = 502, *, actions: list | None = None, code: str = ""):
         super().__init__(message)
         self.status = status
+        self.actions = actions or []
+        self.code = code
+
+
+def friendly_connection_message(target: str, error: BaseException) -> str:
+    """Turn socket failures into a sentence a musician can act on."""
+    text = str(error).casefold()
+    refused = any(token in text for token in ("10061", "connection refused", "actively refused", "errno 111", "winerror 10061"))
+    timed_out = "timed out" in text or "timeout" in text
+    lowered = target.casefold()
+    if "8001" in lowered or "acestep" in lowered:
+        name = "ACE-Step"
+    elif "2376" in lowered or "acemusic" in lowered or "flash" in lowered:
+        name = "ACE Music Flash"
+    else:
+        name = "The music engine"
+    if refused:
+        return f"{name} isn't running."
+    if timed_out:
+        return f"{name} didn't answer in time."
+    return f"Can't reach {name}."
 
 
 @dataclass(frozen=True)
@@ -157,7 +178,7 @@ def request_json(url: str, payload: dict | list | None = None, *, timeout: int =
             pass
         raise EngineError(f"The music engine returned HTTP {error.code}: {detail}", 502) from error
     except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise EngineError(f"Can't reach the music engine at {url}. {error}", 503) from error
+        raise EngineError(friendly_connection_message(url, error), 503) from error
     if "json" in content_type or body[:1] in (b"{", b"["):
         try:
             return json.loads(body.decode("utf-8"))

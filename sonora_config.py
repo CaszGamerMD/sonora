@@ -81,3 +81,9 @@ MODEL_DIR = configured_path(
 )
 OUTPUT_DIR = configured_path("SONORA_OUTPUT_DIR", Path.home() / "Music" / "Sonora", "output_dir")
 LOG_DIR = configured_path("SONORA_LOG_DIR", USER_DATA_DIR / "logs", "log_dir")
+ACE_DIR = configured_path("SONORA_ACE_ROOT", USER_DATA_DIR / "ACE-Step-1.5", "ace_root")
+ACE_MODEL_DIR = configured_path(
+    "SONORA_ACE_MODELS_DIR",
+    Path.home() / "AI" / "ace-step-models",
+    "ace_models_dir",
+)

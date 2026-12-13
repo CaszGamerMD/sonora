@@ -511,7 +511,9 @@ def main() -> int:
             elif host is None:
                 print(f"ACE Music Flash is the selected engine, but {FLASH_EXE} is not installed. Sonora will open without it.")
         else:
-            print("ACE-Step 1.5 is the selected engine. Sonora does not download it. Start its API on 127.0.0.1:8001, or change the address in Generate.")
+            import sonora_runtime
+            sonora_runtime.autostart()
+            print("Sonora will start ACE-Step when it is installed, or Flash when that program is already on this PC.")
     except Exception as error:
         print(f"Music engine startup failed: {error}")
         show_message("Music engine", f"{error}\n\nSonora will still open so you can edit and export.\n\nLogs: {LOG_DIR}", error=True)
@@ -577,6 +579,11 @@ def main() -> int:
         )
         return 1
     finally:
+        try:
+            import sonora_runtime
+            sonora_runtime.stop_owned_engines()
+        except Exception:
+            pass
         if bridge_process is not None and bridge_process.poll() is None:
             bridge_process.terminate()
             try:

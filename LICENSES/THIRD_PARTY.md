@@ -22,7 +22,7 @@ FFmpeg in this tree was built with GPL, version-3, nonfree, and autodetection di
 - Weights: the Hugging Face model card for `ACE-Music/Ace-Step1.5` is tagged **MIT**. The language models are derived from Qwen, which is Apache 2.0.
 - Open question: GitHub issue [ACE-Music/ACE-Step-1.5#1392](https://github.com/ACE-Music/ACE-Step-1.5/issues/1392) asks the maintainers to confirm in writing that the MIT tag covers the weights (not only the code), that commercial use of generated music is allowed, and that the Qwen captioner adds no extra restriction. As of 13 December 2026 that issue has no maintainer reply, and the weights repository may not contain its own `LICENSE` file.
 
-Sonora treats ACE-Step as the default engine **the user runs**. The installer does not download the code or the weights. Point Sonora at `http://127.0.0.1:8001` after you start ACE-Step's API (`acestep-api`, port 8001).
+Sonora can download the official Windows portable package (`https://files.acemusic.ai/acemusic/win/ACE-Step-1.5.7z`) when you press Set up ACE-Step. That package is the app and its embedded Python runtime, not the model weights. The API server then downloads the weights from Hugging Face into your model folder. The installer does not contain either one.
 
 **Owner action:** do not put the weights inside the installer unless you are satisfied the MIT tag is enough, or until the maintainers confirm issue 1392. If you later auto-download the weights, ship the MIT notice and the Apache 2.0 notice for the Qwen-derived LM.
 

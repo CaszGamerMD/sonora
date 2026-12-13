@@ -110,8 +110,8 @@ class StudioMixin:
         except EngineError as error:
             health = {"ok": False, "error": str(error), "engine": engine.id, "engineName": engine.display_name, "models": []}
         limits = engine.limits
-        return {
-            "bridgeVersion": 16,
+        payload = {
+            "bridgeVersion": 17,
             "ok": bool(health.get("ok")),
             "modelsInitialized": bool(health.get("ok")),
             "lmInitialized": bool(health.get("ok")),
@@ -142,6 +142,23 @@ class StudioMixin:
             "error": health.get("error") or "",
             "engines": engine_catalog(),
         }
+        try:
+            import sonora_runtime
+            runtime = sonora_runtime.describe_engines()
+            selected = runtime.get(engine.id) if isinstance(runtime.get(engine.id), dict) else {}
+            if not health.get("ok"):
+                payload["error"] = selected.get("error") or "The music engine isn't running."
+                payload["suggestion"] = runtime.get("suggestion") or ""
+            payload["actions"] = runtime.get("actions") or []
+            payload["job"] = runtime.get("job")
+            payload["log"] = selected.get("log") or ""
+            payload["runtime"] = {
+                "acestep": {key: runtime.get("acestep", {}).get(key) for key in ("installed", "ready", "host", "error", "root")},
+                "flash": {key: runtime.get("flash", {}).get(key) for key in ("installed", "ready", "host", "error", "exe", "downloads")},
+            }
+        except Exception:
+            payload.setdefault("actions", [])
+        return payload
 
     def try_get(self, parsed) -> bool:
         path = parsed.path
@@ -156,6 +173,10 @@ class StudioMixin:
             return True
         if path == "/api/engines":
             self.send_json({"active": active_engine_id(), "engines": engine_catalog()})
+            return True
+        if path == "/api/engines/status":
+            import sonora_runtime
+            self.send_json(sonora_runtime.describe_engines())
             return True
         if path == "/api/publish/platforms":
             self.send_json({"platforms": sonora_publish.PLATFORMS, "aethr": sonora_publish.aethr_key_status()})
@@ -327,6 +348,10 @@ class StudioMixin:
             "/api/publish": self.publish_song,
             "/api/publish/aethr-key": self.save_aethr_key,
             "/api/stems/install": self.install_stems,
+            "/api/engines/acestep/setup": self.setup_acestep_engine,
+            "/api/engines/acestep/start": self.start_acestep_engine,
+            "/api/engines/flash/start": self.start_flash_engine,
+            "/api/engines/use": self.use_engine,
         }
         handler = handlers.get(route)
         if handler is None:
@@ -340,7 +365,14 @@ class StudioMixin:
     def _send_known(self, error: Exception) -> None:
         from app_server import BridgeError
         if isinstance(error, (BridgeError, EngineError, sonora_audio.AudioError)):
-            self.send_json({"error": str(error)}, getattr(error, "status", 500))
+            body = {"error": str(error)}
+            actions = getattr(error, "actions", None)
+            if actions:
+                body["actions"] = actions
+            code = getattr(error, "code", "")
+            if code:
+                body["code"] = code
+            self.send_json(body, getattr(error, "status", 500))
             return
         if isinstance(error, (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError)):
             self.send_json({"error": str(error)}, 500)
@@ -381,10 +413,48 @@ class StudioMixin:
         data = engine.polish(payload)
         self.send_json({"caption": data.get("caption") or data.get("prompt") or "", "lyrics": data.get("lyrics") or "", "bpm": data.get("bpm"), "keyScale": data.get("key_scale") or "", "timeSignature": data.get("time_signature") or ""})
 
+    def setup_acestep_engine(self) -> None:
+        import sonora_runtime
+        payload = {}
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            payload = self.read_request_json(8192)
+        root = None
+        if payload.get("root"):
+            root = Path(str(payload.get("root"))).expanduser()
+        job = sonora_runtime.begin_setup(root)
+        self.send_json({"ok": True, "job": sonora_runtime._public_job(job)}, 202)
+
+    def start_acestep_engine(self) -> None:
+        import sonora_runtime
+        job = sonora_runtime.begin_start("acestep")
+        self.send_json({"ok": True, "job": sonora_runtime._public_job(job)}, 202)
+
+    def start_flash_engine(self) -> None:
+        import sonora_runtime
+        write_settings({"engine": "flash"})
+        job = sonora_runtime.begin_start("flash")
+        self.send_json({"ok": True, "job": sonora_runtime._public_job(job)}, 202)
+
+    def use_engine(self) -> None:
+        payload = self.read_request_json(4096)
+        engine = str(payload.get("engine") or "").strip().lower()
+        if engine not in {"acestep", "flash"}:
+            raise _bridge_error("Choose ACE-Step or ACE Music Flash.", 400)
+        write_settings({"engine": engine})
+        self.send_json({"ok": True, "engine": engine})
+
     def start_generation(self) -> None:
-        from app_server import MAX_BODY_BYTES, BridgeError, safe_song_name, sample_path_for_id
+        from app_server import MAX_BODY_BYTES, BridgeError, sample_path_for_id
+        from sonora_runtime import prepare_for_generation
         payload = self.read_request_json(MAX_BODY_BYTES)
         engine = get_engine()
+        try:
+            healthy = bool(engine.health().get("ok"))
+        except Exception:
+            healthy = False
+        if not healthy:
+            engine = get_engine(prepare_for_generation())
         title = str(payload.get("title", "Untitled song"))[:200].strip() or "Untitled song"
         vocals = str(payload.get("vocals", "Female vocals"))[:40].strip()
         time_signature = str(payload.get("timeSignature", ""))[:8].strip()

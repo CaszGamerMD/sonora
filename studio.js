@@ -333,6 +333,33 @@
     } catch (error) { toast(error.message); }
   });
 
+  async function enginePost(path, body) {
+    const payload = await readJson(await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    }));
+    toast(payload.job?.stage || 'Working on the music engine…');
+    window.setTimeout(() => fetch('/api/status', { cache: 'no-store' }).then((response) => response.json()).then((status) => {
+      const note = $('#engine-note');
+      if (note) note.textContent = status.job?.stage || status.error || status.suggestion || note.textContent;
+      const log = $('#engine-log');
+      if (log && status.log) {
+        log.hidden = false;
+        log.textContent = status.log;
+      }
+    }).catch(() => {}), 600);
+    return payload;
+  }
+  $('#engine-start')?.addEventListener('click', () => enginePost('/api/engines/acestep/start').catch((error) => toast(error.message)));
+  $('#engine-setup')?.addEventListener('click', async () => {
+    const chosen = window.prompt('Paste an existing ACE-Step folder, or leave this blank to download the official Windows package.', '');
+    if (chosen === null) return;
+    try {
+      await enginePost('/api/engines/acestep/setup', chosen.trim() ? { root: chosen.trim() } : {});
+    } catch (error) { toast(error.message); }
+  });
+  $('#engine-switch-flash')?.addEventListener('click', () => enginePost('/api/engines/flash/start').catch((error) => toast(error.message)));
   $('#engine-select')?.addEventListener('change', saveEngine);
   $('#acestep-host')?.addEventListener('change', saveEngine);
   $('#flash-host')?.addEventListener('change', saveEngine);

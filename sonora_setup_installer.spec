@@ -1,4 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
+# The installer ships the app, the LGPL FFmpeg runtime, and license notices.
+# It does not bundle ACE-Step, ACE Music Flash, Demucs, or any model weights.
+# ACE-Step's official Windows package is downloaded later by Sonora itself.
 
 from pathlib import Path
 
