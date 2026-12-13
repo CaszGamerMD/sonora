@@ -23,6 +23,8 @@ import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from sonora_boot import close_boot_splash
+
 APP_NAME = "Sonora Studio"
 WEBVIEW2_BOOTSTRAPPER_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 FLASH_RELEASE_URL = "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download"
@@ -533,11 +535,15 @@ class Installer:
         self.root.destroy()
 
     def run(self):
+        self.root.update_idletasks()
+        self.root.update()
+        close_boot_splash()
         self.root.mainloop()
 
 
 def main() -> int:
     if "--self-test" in sys.argv:
+        close_boot_splash()
         bundle_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
         bundled_app = bundle_root / "SonoraStudio.exe"
         if not bundled_app.is_file():
@@ -581,6 +587,7 @@ def main() -> int:
         Installer().run()
         return 0
     except Exception as error:
+        close_boot_splash()
         try:
             import tkinter as tk
             from tkinter import messagebox
