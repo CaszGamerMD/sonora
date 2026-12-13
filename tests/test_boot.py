@@ -29,10 +29,42 @@ def test_close_boot_splash_closes_a_live_splash_once(monkeypatch):
             closed.append(True)
 
     monkeypatch.setattr(sonora_boot.sys, "frozen", True, raising=False)
+    monkeypatch.setenv("_PYI_SPLASH_IPC", "51234")
     monkeypatch.setitem(sys.modules, "pyi_splash", FakeSplash)
     sonora_boot.close_boot_splash()
     sonora_boot.close_boot_splash()
     assert closed == [True]
+
+
+def test_close_boot_splash_ignores_a_frozen_app_without_splash_ipc(monkeypatch):
+    imported = []
+    real_import = __import__
+
+    def tracking_import(name, *args, **kwargs):
+        if name == "pyi_splash":
+            imported.append(name)
+            raise KeyError("_PYI_SPLASH_IPC")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(sonora_boot.sys, "frozen", True, raising=False)
+    monkeypatch.delenv("_PYI_SPLASH_IPC", raising=False)
+    monkeypatch.setattr("builtins.__import__", tracking_import)
+    sonora_boot.close_boot_splash()
+    assert imported == []
+
+
+def test_close_boot_splash_swallows_a_broken_splash_module(monkeypatch):
+    real_import = __import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == "pyi_splash":
+            raise KeyError("_PYI_SPLASH_IPC")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(sonora_boot.sys, "frozen", True, raising=False)
+    monkeypatch.setenv("_PYI_SPLASH_IPC", "1")
+    monkeypatch.setattr("builtins.__import__", broken_import)
+    sonora_boot.close_boot_splash()
 
 
 def test_splash_images_carry_the_startup_sentence():
