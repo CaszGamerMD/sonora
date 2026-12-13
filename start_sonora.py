@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -21,6 +22,8 @@ FLASH_PORTS = range(23765, 23785)
 BRIDGE_PORTS = range(5174, 5200)
 FLASH_WORK_DIR = USER_DATA_DIR / "flash-sessions"
 FLASH_LICENSE_URL = "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash"
+SAFE_CLOSE_NOTE = "Closing this window is safe. Downloads stop, and the next launch resumes them."
+OPEN_LOGS_LABEL = "Open logs folder"
 
 
 class TeeStream:
@@ -130,54 +133,169 @@ def show_message(title: str, message: str, *, error: bool = False) -> None:
 
 
 class StartupStatus:
-    """Small native status window while ACE Music Flash prepares or loads."""
+    """First-run window. It stays up for downloads that take a long time and reports each step."""
 
     def __init__(self):
         import tkinter as tk
         from tkinter import ttk
 
         self.root = tk.Tk()
-        self.root.title("Starting Sonora Studio")
-        self.root.geometry("480x170")
-        self.root.resizable(False, False)
+        self.root.title("Starting Sonora")
+        self.root.geometry("680x460")
+        self.root.minsize(560, 380)
+        self.root.resizable(True, True)
         self.root.attributes("-topmost", True)
+        self.opened = time.monotonic()
         self.cancelled = False
-        self.label = tk.Label(
-            self.root,
-            text="Preparing the local music engine…",
-            font=("Segoe UI", 12, "bold"),
-            wraplength=420,
-            justify="left",
-        )
-        self.label.pack(padx=24, pady=(24, 12), anchor="w")
-        self.detail = tk.Label(
-            self.root,
-            text="First-time setup may download the inference environment and about 13 GB of model files.\nKeep this window open and stay connected to the internet.",
-            font=("Segoe UI", 9),
-            wraplength=420,
-            justify="left",
-        )
-        self.detail.pack(padx=24, pady=(0, 14), anchor="w")
-        self.progress = ttk.Progressbar(self.root, mode="indeterminate", length=430)
-        self.progress.pack(padx=24, pady=(0, 16))
+        self.cancel_event = threading.Event()
+        self.job = None
+        self.step = "Starting Sonora"
+        self.received = 0
+        self.total = 0
+        self.log_name = ""
+        self._measure = None
+        self._last_measure = 0.0
+        self._sample_step = ""
+        self._phase_started = self.opened
+        self._samples: list[tuple[float, int]] = []
+        self._log_text = ""
+        self._bar_mode = ""
+        body = tk.Frame(self.root, padx=20, pady=16)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text="Sonora", font=("Segoe UI", 11)).pack(anchor="w")
+        self.step_label = tk.Label(body, text=self.step, font=("Segoe UI", 14, "bold"), justify="left", anchor="w")
+        self.step_label.pack(anchor="w", fill="x", pady=(8, 10))
+        self.progress = ttk.Progressbar(body, mode="indeterminate")
+        self.progress.pack(fill="x", pady=(0, 8))
         self.progress.start(12)
+        self._bar_mode = "indeterminate"
+        self.detail = tk.Label(body, text="Elapsed 0 s", font=("Segoe UI", 9), justify="left", anchor="w")
+        self.detail.pack(anchor="w", fill="x")
+        self.log = tk.Text(body, height=8, wrap="word", font=("Consolas", 9), relief="solid", borderwidth=1)
+        self.log.pack(fill="both", expand=True, pady=(12, 8))
+        self.log.insert("1.0", "Log output will appear here.")
+        self.log.configure(state="disabled")
+        tk.Label(body, text=SAFE_CLOSE_NOTE, font=("Segoe UI", 9), justify="left", anchor="w", wraplength=620).pack(anchor="w", fill="x", pady=(0, 8))
+        ttk.Button(body, text=OPEN_LOGS_LABEL, command=self.open_logs).pack(anchor="w")
+        self.note = body.winfo_children()[-2]
+        self.root.bind("<Configure>", self._resize)
         self.root.protocol("WM_DELETE_WINDOW", self.cancel)
         self.root.update_idletasks()
         self.root.update()
         close_boot_splash()
 
-    def cancel(self):
-        self.cancelled = True
-        self.label.configure(text="Closing Sonora…")
-        self.detail.configure(text="Any local model download already underway will be left untouched.")
-        self.root.update_idletasks()
+    def follow(self, job: dict) -> None:
+        self.job = job
+        self._measure = None
 
-    def update(self):
+    def set_phase(self, step: str, *, log_name: str = "", total: int = 0, measure=None) -> None:
+        self.job = None
+        self.step = step
+        self.log_name = log_name
+        self.total = int(total)
+        self.received = 0
+        self._measure = measure
+        self._last_measure = 0.0
+
+    def _snapshot(self) -> tuple[str, int, int, str]:
+        job = self.job
+        if job is not None:
+            return (
+                str(job.get("stage") or self.step),
+                int(job.get("received") or 0),
+                int(job.get("total") or 0),
+                str(job.get("log") or ""),
+            )
+        return self.step, int(self.received), int(self.total), self.log_name
+
+    def _resize(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        width = max(240, event.width - 48)
+        self.step_label.configure(wraplength=width)
+        self.detail.configure(wraplength=width)
+        self.note.configure(wraplength=width)
+
+    def open_logs(self) -> None:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            if os.name == "nt":
+                os.startfile(LOG_DIR)  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", str(LOG_DIR)])
+        except OSError:
+            pass
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        self.cancel_event.set()
+        self.step_label.configure(text="Closing…")
+        self.detail.configure(text="Downloads already saved will resume the next time Sonora starts.")
+
+    def update(self) -> bool:
+        import sonora_runtime
+
+        now = time.monotonic()
+        if now - self.opened > 5:
+            try:
+                if self.root.attributes("-topmost"):
+                    self.root.attributes("-topmost", False)
+            except Exception:
+                pass
+        if self.job is None and self._measure is not None and now - self._last_measure > 1:
+            self._last_measure = now
+            try:
+                received, total = self._measure()
+            except OSError:
+                received, total = self.received, self.total
+            self.received = int(received)
+            self.total = int(total)
+        step, received, total, log_name = self._snapshot()
+        if step != self._sample_step:
+            self._sample_step = step
+            self._phase_started = now
+            self._samples = []
+        self._samples.append((now, received))
+        self._samples = [item for item in self._samples if now - item[0] <= 8]
+        speed = 0.0
+        if len(self._samples) >= 2:
+            elapsed_window = self._samples[-1][0] - self._samples[0][0]
+            delta = self._samples[-1][1] - self._samples[0][1]
+            if elapsed_window > 0 and delta > 0:
+                speed = delta / elapsed_window
+        line, mode = sonora_runtime.describe_transfer(
+            received=received,
+            total=total,
+            elapsed=now - self._phase_started,
+            speed=speed,
+        )
+        self.step_label.configure(text=step)
+        self.root.title(step)
+        self.detail.configure(text=line)
+        if mode != self._bar_mode:
+            if self._bar_mode == "indeterminate":
+                self.progress.stop()
+            self.progress.configure(mode=mode, maximum=100)
+            if mode == "indeterminate":
+                self.progress.start(12)
+            self._bar_mode = mode
+        if mode == "determinate":
+            self.progress["value"] = 0 if total <= 0 else min(100, received * 100 / total)
+        tail = sonora_runtime.log_tail(log_name, 14) if log_name else ""
+        if not tail:
+            tail = "Log output will appear here."
+        if tail != self._log_text:
+            self._log_text = tail
+            self.log.configure(state="normal")
+            self.log.delete("1.0", "end")
+            self.log.insert("1.0", tail)
+            self.log.configure(state="disabled")
+            self.log.see("end")
         self.root.update_idletasks()
         self.root.update()
         return not self.cancelled
 
-    def close(self):
+    def close(self) -> None:
         try:
             self.progress.stop()
             self.root.destroy()
@@ -283,7 +401,8 @@ def run_flash_command(command: list[str], *, name: str, label: str, status_windo
                         process.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         process.kill()
-                    raise RuntimeError(f"{label} was cancelled. Any completed downloads remain available for resuming.")
+                    from sonora_runtime import SetupCancelled
+                    raise SetupCancelled()
                 time.sleep(0.2)
             if process.poll() is None:
                 process.terminate()
@@ -342,18 +461,85 @@ def ensure_flash_service(status_window: StartupStatus) -> str:
         )
     FLASH_WORK_DIR.mkdir(parents=True, exist_ok=True)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    run_flash_command([str(FLASH_EXE), "setup"], name="flash-setup.log", label="Preparing the ACE Music inference environment…", status_window=status_window, env=env)
+    import sonora_runtime
+    status_window.set_phase("Preparing Flash", log_name="flash-setup.log")
+    run_flash_command([str(FLASH_EXE), "setup"], name="flash-setup.log", label="Preparing Flash", status_window=status_window, env=env)
     if not flash_models_ready():
-        run_flash_command([str(FLASH_EXE), "download", "--models", str(MODEL_DIR)], name="flash-download.log", label="Downloading ACE Music Flash models…", status_window=status_window, env=env)
+        status_window.set_phase(
+            "Downloading Flash models",
+            log_name="flash-download.log",
+            total=sonora_runtime.FLASH_MODEL_ESTIMATE_BYTES,
+            measure=lambda: (sonora_runtime.directory_size(MODEL_DIR), sonora_runtime.FLASH_MODEL_ESTIMATE_BYTES),
+        )
+        run_flash_command([str(FLASH_EXE), "download", "--models", str(MODEL_DIR)], name="flash-download.log", label="Downloading Flash models", status_window=status_window, env=env)
+    status_window.set_phase("Starting Flash", log_name="flash-service.log")
     run_flash_command(
         [str(FLASH_EXE), "service", "start", "--models", str(MODEL_DIR), "--out", str(FLASH_WORK_DIR), "--staged"],
-        name="flash-service.log", label="Loading ACE Music v1 Flash…", status_window=status_window,
+        name="flash-service.log", label="Starting Flash", status_window=status_window,
         env=env, timeout=60 * 60,
     )
     host = flash_service_url()
     if not host:
         raise RuntimeError(f"ACE Music Flash didn't become available. Review {LOG_DIR / 'flash-service.log'}.")
     return host
+
+
+def run_acestep_first_launch(window: StartupStatus) -> None:
+    """Download, extract, and start ACE-Step while the startup window is on screen."""
+    import sonora_runtime
+    from sonora_config import read_settings, write_settings
+
+    root = sonora_runtime.find_acestep_root()
+    pending = bool(read_settings().get("pending_acestep_setup"))
+    if root is None:
+        job = {
+            "stage": "Downloading the ACE-Step package",
+            "status": "running",
+            "received": 0,
+            "total": 0,
+            "log": "ace-step-setup.log",
+        }
+        window.follow(job)
+
+        def tick() -> None:
+            window.update()
+
+        sonora_runtime.setup_acestep(job, cancel=window.cancel_event, on_tick=tick)
+        write_settings({"pending_acestep_setup": False})
+    elif pending:
+        write_settings({"pending_acestep_setup": False})
+    if window.cancelled:
+        raise sonora_runtime.SetupCancelled()
+    result = sonora_runtime.start_acestep()
+    message = str(result.get("message") or "").lower()
+    if result.get("started") is False and "already running" in message:
+        return
+    job = {"stage": "Starting ACE-Step", "status": "running", "received": 0, "total": 0, "log": "ace-step.log"}
+    window.follow(job)
+    baseline = sonora_runtime.weight_cache_bytes()
+    while not window.cancelled:
+        grown = max(0, sonora_runtime.weight_cache_bytes() - baseline)
+        if grown >= 8 * 1024 * 1024:
+            job["stage"] = "Downloading model weights"
+            job["received"] = grown
+            job["total"] = sonora_runtime.ACE_WEIGHT_ESTIMATE_BYTES
+        else:
+            job["stage"] = "Starting ACE-Step"
+            job["received"] = 0
+            job["total"] = 0
+        window.update()
+        if any(sonora_runtime.acestep_is_ready(port) for port in sonora_runtime.ACE_PORTS):
+            job["stage"] = "ACE-Step is ready"
+            window.update()
+            return
+        process = sonora_runtime._PROCESSES.get("acestep")
+        if process is not None and process.poll() is not None:
+            raise sonora_runtime.EngineError(
+                "ACE-Step stopped while it was starting. The log is in the logs folder. Sonora will still open.",
+                502,
+            )
+        time.sleep(0.35)
+    raise sonora_runtime.SetupCancelled()
 
 
 def setup_flash_environment(host: str | None, bridge_port: int) -> dict[str, str]:
@@ -514,6 +700,7 @@ def main() -> int:
     print(f"WebView2 Runtime: {runtime_version}")
 
     host = None
+    import sonora_runtime
     try:
         from sonora_engines import active_engine_id
         if active_engine_id() == "flash":
@@ -529,10 +716,18 @@ def main() -> int:
                         status_window.close()
             elif host is None:
                 print(f"ACE Music Flash is the selected engine, but {FLASH_EXE} is not installed. Sonora will open without it.")
+                sonora_runtime.autostart()
+        elif sonora_runtime.describe_engines()["acestep"]["ready"]:
+            print("ACE-Step is already running.")
         else:
-            import sonora_runtime
-            sonora_runtime.autostart()
-            print("Sonora will start ACE-Step when it is installed, or Flash when that program is already on this PC.")
+            status_window = StartupStatus()
+            try:
+                run_acestep_first_launch(status_window)
+            finally:
+                status_window.close()
+            print("ACE-Step startup finished. Sonora will open.")
+    except sonora_runtime.SetupCancelled:
+        print("Startup window closed. Sonora will open, and the next launch resumes downloads.")
     except Exception as error:
         print(f"Music engine startup failed: {error}")
         show_message("Music engine", f"{error}\n\nSonora will still open so you can edit and export.\n\nLogs: {LOG_DIR}", error=True)

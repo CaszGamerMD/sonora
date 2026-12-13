@@ -80,7 +80,7 @@ def test_existing_acestep_is_reused(monkeypatch):
 def test_setup_downloads_the_official_package_and_not_weights(monkeypatch, tmp_path):
     seen = {}
 
-    def fake_download(destination, progress):
+    def fake_download(destination, progress, cancel=None):
         seen["url_constant"] = sonora_runtime.ACE_PACKAGE_URL
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(b"not-a-real-archive")
@@ -162,6 +162,166 @@ def test_pointing_at_an_existing_folder_skips_the_download(monkeypatch, tmp_path
     assert sonora_runtime.setup_acestep(job, root=root) == root
     assert saved["ace_root"] == str(root)
     assert job["status"] == "succeeded"
+
+
+class _FakeDownload:
+    def __init__(self, body: bytes, code: int, headers: dict):
+        self._body = body
+        self._code = code
+        self.headers = headers
+
+    def getcode(self):
+        return self._code
+
+    def geturl(self):
+        return sonora_runtime.ACE_PACKAGE_URL
+
+    def read(self, size):
+        chunk = self._body[:size]
+        self._body = self._body[size:]
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_download_writes_a_complete_package_and_removes_the_part_file(monkeypatch, tmp_path):
+    payload = b"abcdefghijklmnopqrstuvwxyz"
+    calls = []
+
+    def fake_open(request, timeout=60):
+        calls.append(request.get_header("Range"))
+        return _FakeDownload(payload, 200, {"Content-Length": str(len(payload))})
+
+    monkeypatch.setattr(sonora_runtime.urllib.request, "urlopen", fake_open)
+    destination = tmp_path / "ACE-Step-1.5.7z"
+    seen = {}
+    sonora_runtime.download_official_package(destination, lambda received, total: seen.update(received=received, total=total))
+    assert calls == [None]
+    assert destination.read_bytes() == payload
+    assert not destination.with_name(destination.name + ".part").exists()
+    assert seen == {"received": len(payload), "total": len(payload)}
+
+
+def test_download_resumes_a_partial_file_with_http_range(monkeypatch, tmp_path):
+    payload = b"abcdefghijklmnopqrstuvwxyz"
+    calls = []
+
+    def fake_open(request, timeout=60):
+        header = request.get_header("Range")
+        calls.append(header)
+        start = int(header.split("=", 1)[1].rstrip("-"))
+        body = payload[start:]
+        headers = {"Content-Range": f"bytes {start}-{len(payload) - 1}/{len(payload)}", "Content-Length": str(len(body))}
+        return _FakeDownload(body, 206, headers)
+
+    monkeypatch.setattr(sonora_runtime.urllib.request, "urlopen", fake_open)
+    destination = tmp_path / "ACE-Step-1.5.7z"
+    destination.write_bytes(payload[:11])
+    sonora_runtime.download_official_package(destination, lambda received, total: None)
+    assert calls == ["bytes=11-"]
+    assert destination.read_bytes() == payload
+    assert not destination.with_name(destination.name + ".part").exists()
+
+
+def test_download_keeps_a_short_file_and_does_not_leave_a_final_package(monkeypatch, tmp_path):
+    def fake_open(request, timeout=60):
+        return _FakeDownload(b"short", 200, {"Content-Length": "100"})
+
+    monkeypatch.setattr(sonora_runtime.urllib.request, "urlopen", fake_open)
+    destination = tmp_path / "ACE-Step-1.5.7z"
+    with pytest.raises(EngineError, match="partial file"):
+        sonora_runtime.download_official_package(destination, lambda received, total: None)
+    partial = destination.with_name(destination.name + ".part")
+    assert partial.read_bytes() == b"short"
+    assert not destination.exists()
+
+
+def test_download_stop_leaves_the_part_file(monkeypatch, tmp_path):
+    payload = b"x" * (300 * 1024)
+    cancel = threading.Event()
+
+    def fake_open(request, timeout=60):
+        return _FakeDownload(payload, 200, {"Content-Length": str(len(payload))})
+
+    def progress(received, total):
+        cancel.set()
+
+    monkeypatch.setattr(sonora_runtime.urllib.request, "urlopen", fake_open)
+    destination = tmp_path / "ACE-Step-1.5.7z"
+    with pytest.raises(sonora_runtime.SetupCancelled):
+        sonora_runtime.download_official_package(destination, progress, cancel=cancel)
+    assert not destination.exists()
+    assert destination.with_name(destination.name + ".part").is_file()
+
+
+def test_completed_range_promotes_the_part_file(monkeypatch, tmp_path):
+    payload = b"done-package"
+
+    def fake_open(request, timeout=60):
+        from email.message import Message
+        headers = Message()
+        headers["Content-Range"] = f"bytes */{len(payload)}"
+        raise sonora_runtime.urllib.error.HTTPError(sonora_runtime.ACE_PACKAGE_URL, 416, "Range", headers, None)
+
+    monkeypatch.setattr(sonora_runtime.urllib.request, "urlopen", fake_open)
+    destination = tmp_path / "ACE-Step-1.5.7z"
+    destination.write_bytes(payload)
+    sonora_runtime.download_official_package(destination, lambda received, total: None)
+    assert destination.read_bytes() == payload
+    assert not destination.with_name(destination.name + ".part").exists()
+
+
+def test_extract_refuses_a_partial_download(tmp_path):
+    partial = tmp_path / "ACE-Step-1.5.7z.part"
+    partial.write_bytes(b"partial")
+    with pytest.raises(EngineError, match="unfinished"):
+        sonora_runtime.extract_archive(partial, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_setup_does_not_extract_when_the_download_fails(monkeypatch, tmp_path):
+    def boom(*args, **kwargs):
+        raise EngineError("The ACE-Step download stopped before the full package arrived.", 502)
+
+    monkeypatch.setattr(sonora_runtime, "download_official_package", boom)
+    monkeypatch.setattr(sonora_runtime, "USER_DATA_DIR", tmp_path)
+    extracted = []
+    monkeypatch.setattr(sonora_runtime, "extract_archive", lambda *args, **kwargs: extracted.append(True))
+    job = {"stage": "", "status": "running"}
+    with pytest.raises(EngineError):
+        sonora_runtime.setup_acestep(job)
+    assert extracted == []
+
+
+def test_transfer_line_uses_size_when_known_and_elapsed_time_otherwise():
+    known, mode = sonora_runtime.describe_transfer(received=500 * 1024 ** 2, total=2 * 1024 ** 3, elapsed=40, speed=5 * 1024 ** 2)
+    assert mode == "determinate"
+    assert "500 MB of 2.0 GB" in known
+    assert "5.0 MB/s" in known
+    assert "Elapsed" in known
+    unknown, other = sonora_runtime.describe_transfer(received=0, total=0, elapsed=125, speed=0)
+    assert other == "indeterminate"
+    assert unknown == "Elapsed 2 min 5 s"
+
+
+def test_directory_size_counts_files(tmp_path):
+    folder = tmp_path / "weights"
+    folder.mkdir()
+    (folder / "a.bin").write_bytes(b"12345")
+    nested = folder / "hub"
+    nested.mkdir()
+    (nested / "b.bin").write_bytes(b"123")
+    assert sonora_runtime.directory_size(folder) == 8
+
+
+def test_startup_window_explains_that_closing_resumes():
+    import start_sonora
+    assert "resume" in start_sonora.SAFE_CLOSE_NOTE.lower()
+    assert start_sonora.OPEN_LOGS_LABEL == "Open logs folder"
 
 
 def test_start_route_is_friendly_when_nothing_is_installed(server, monkeypatch):
