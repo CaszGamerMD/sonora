@@ -17,6 +17,8 @@
 .main-content:not([data-stage="edit"]) .stage-edit,.main-content:not([data-stage="release"]) .stage-release,.main-content:not([data-stage="about"]) .stage-about{display:none}
 .engine-box{margin-top:14px;padding:10px;border:1px solid #30312b;border-radius:4px;background:#141512}
 .engine-note,.engine-credit{margin:8px 0 0;color:#77796f;font-size:9px;line-height:1.5}
+.engine-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.engine-log{max-height:140px;overflow:auto;margin:8px 0 0;padding:8px;background:#10110e;border:1px solid #30312b;border-radius:4px;color:#c9d7a4;font:9px/1.45 var(--mono);white-space:pre-wrap}
 .engine-credit a{color:#c5e28c}
 .engine-hosts{display:grid;gap:6px;margin-top:8px}
 .engine-hosts label{display:grid;gap:4px;color:#85877d;font:8px var(--mono);letter-spacing:.4px}

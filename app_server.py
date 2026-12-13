@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -637,6 +638,10 @@ class SonoraHandler(StudioMixin, BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    import atexit
+    import sonora_runtime
+    atexit.register(sonora_runtime.stop_owned_engines)
+    threading.Thread(target=sonora_runtime.autostart, name="sonora-engine-autostart", daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), SonoraHandler)
     server.daemon_threads = True
     print(f"Sonora local studio: http://{HOST}:{PORT}")

@@ -277,7 +277,7 @@ def test_publish_plan_is_manual_without_an_upload_api():
 def test_status_reports_engine_capabilities(server, fake_engine):
     status, payload = request(server, "GET", "/api/status")
     assert status == 200
-    assert payload["bridgeVersion"] == 16
+    assert payload["bridgeVersion"] == 17
     assert payload["engine"] == "acestep"
     assert payload["supportsPolish"] is True
     assert payload["supportsAnalysis"] is False

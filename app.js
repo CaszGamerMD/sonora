@@ -1137,14 +1137,15 @@
       const response = await fetch('/api/status', { cache: 'no-store' });
       const status = await response.json();
       applyEngineStatus(status);
-      if (status.bridgeVersion && status.bridgeVersion < 16) {
+      if (status.bridgeVersion && status.bridgeVersion < 17) {
         setNotice('Restart Sonora.', 'This page is newer than the local bridge. Close Sonora and open it again.');
         return;
       }
       if (status.ok && status.modelsInitialized) {
         setStatusNotice('Local studio ready.', `${status.engineName || status.model || 'Music engine'} · Running only on this computer.`);
       } else {
-        setStatusNotice('Engine not connected.', status.error || 'The studio is open. Connect ACE-Step on the Generate page, or point Flash at a copy you installed.');
+        const friendly = status.suggestion ? `${status.error || "The music engine isn't running."} ${status.suggestion}` : (status.error || "The music engine isn't running.");
+        setStatusNotice(status.job ? 'Starting the music engine.' : "The music engine isn't running.", friendly, status.job ? '' : 'error');
       }
     } catch {
       setStatusNotice('Local studio isn’t connected.', 'Close this window and launch Sonora using start-sonora.bat.');
@@ -1161,6 +1162,7 @@
     generateButton.innerHTML = '<span class="render-spark">✦</span> Try again <span class="render-arrow">↗</span>';
     $('#draft-badge').textContent = 'DRAFT';
     setStatusNotice('Generation didn’t finish.', message, 'error');
+    if ($('#engine-note')) $('#engine-note').textContent = message;
   }
 
   function selectGeneratedTake(index, autoplay = false) {
@@ -1327,7 +1329,11 @@
     setStatusNotice('Creating your song locally.', 'Your lyrics stay on this computer. This may take a few minutes.');
     try {
       const { response, result } = await submitGenerationBrief(brief);
-      if (!response.ok) throw new Error(result.error || `Local studio returned HTTP ${response.status}.`);
+      if (!response.ok) {
+        const failure = new Error(result.error || `Local studio returned HTTP ${response.status}.`);
+        failure.actions = result.actions;
+        throw failure;
+      }
       if (!briefOverride) {
         lastGenerationBrief = { ...brief, sampleIds: [...brief.sampleIds], sampleBlend: { ...brief.sampleBlend }, mastering: { ...brief.mastering } };
       }
@@ -1656,6 +1662,26 @@
       const captionLimit = status.limits.combinedChars || status.limits.captionChars || 4000;
       $('#direction-count').textContent = `${styleNotes.value.length.toLocaleString()} / ${Number(captionLimit).toLocaleString()}`;
     }
+    const note = $('#engine-note');
+    if (note) {
+      const pieces = [status.ok ? `${status.engineName} is ready.` : (status.error || "The music engine isn't running.")];
+      if (status.suggestion) pieces.push(status.suggestion);
+      if (status.job?.stage) pieces.push(status.job.stage);
+      note.textContent = pieces.join(' ');
+    }
+    const log = $('#engine-log');
+    if (log) {
+      log.hidden = !status.log;
+      log.textContent = status.log || '';
+    }
+    const flashInstalled = Boolean(status.runtime?.flash?.installed);
+    const aceInstalled = Boolean(status.runtime?.acestep?.installed);
+    const start = $('#engine-start');
+    const setup = $('#engine-setup');
+    const flash = $('#engine-switch-flash');
+    if (start) start.hidden = !aceInstalled || Boolean(status.runtime?.acestep?.ready);
+    if (setup) setup.hidden = false;
+    if (flash) flash.hidden = !flashInstalled;
   }
   $('#cancel-generation').addEventListener('click', cancelGeneration);
   const originalSetVisible = setGenerationVisible;

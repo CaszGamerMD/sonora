@@ -500,7 +500,7 @@ class Installer:
         ttk.Label(body, text="Sonora Studio", font=("Segoe UI", 19, "bold")).pack(anchor="w")
         ttk.Label(
             body,
-            text="Installs Sonora Studio, its LGPL FFmpeg runtime, and license notices. It does not download ACE-Step, ACE Music Flash, or Demucs weights. Generation works after you run an engine yourself. ACE-Step 1.5 is the default. Flash is optional and stays your install.",
+            text="Installs Sonora Studio, its LGPL FFmpeg runtime, and license notices. It does not bundle ACE-Step, ACE Music Flash, or model weights. On first use, Sonora can download the official ACE-Step Windows package; the weights download from Hugging Face when that server starts. If you already installed Flash, Sonora can start that copy and will not download it.",
             wraplength=640,
             justify="left",
         ).pack(anchor="w", pady=(5, 12))
@@ -602,7 +602,7 @@ class Installer:
                     self.progress.configure(mode="determinate", value=100)
                     self.status_var.set("Installation complete. First launch downloads ACE Music's local inference environment and model weights if needed.")
                     from tkinter import messagebox
-                    messagebox.showinfo("Sonora Studio installed", f"Sonora Studio is installed.\n\n{event[1]}\n\nThe Microsoft WebView2 Runtime has been checked or installed. Start Sonora from your desktop or Start menu. This installer did not download ACE-Step, ACE Music Flash, or stem weights. Point Generate at an ACE-Step API you run, or at a Flash service you installed yourself.\n\nIf the app fails to open, check %LOCALAPPDATA%\\Sonora Studio\\logs\\launcher.log.", parent=self.root)
+                    messagebox.showinfo("Sonora Studio installed", f"Sonora Studio is installed.\n\n{event[1]}\n\nThe Microsoft WebView2 Runtime has been checked or installed. Start Sonora from your desktop or Start menu. If Flash is already installed, Sonora starts that copy. Otherwise use Set up ACE-Step in the app. This installer does not include model weights.\n\nIf the app fails to open, check %LOCALAPPDATA%\\Sonora Studio\\logs\\launcher.log.", parent=self.root)
                     self.root.destroy()
                     return
         except queue.Empty:

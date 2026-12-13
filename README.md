@@ -6,10 +6,12 @@ Generation stays on the computer. Sonora does not host an audio API.
 
 ## Engines
 
-The studio has a pluggable engine layer.
+The studio has a pluggable engine layer. Sonora starts the one that is actually available instead of failing with a connection error.
 
-- **ACE-Step 1.5** is the default. Install and run it yourself, then leave the Generate page pointed at `http://127.0.0.1:8001`. Sonora does not bundle or download the code or the weights. The code is MIT. The weight repositories are tagged MIT; see `LICENSES/THIRD_PARTY.md` for the open confirmation question.
-- **ACE Music v1 Flash** is optional. If you already installed the official CLI, set the engine to Flash and the host (usually `http://127.0.0.1:23765`). The installer never downloads `acemusic.exe` or the Flash weights. Flash's Community License needs a separate written permission before anyone redistributes those weights or offers Flash as the generation app. A personal install is the user's own acceptance of that license. The Generate page shows the required ACE Music link when Flash is selected.
+- **ACE-Step 1.5** is the default. Press **Set up ACE-Step**, or generate once when nothing else is installed, and Sonora downloads the official Windows package from `https://files.acemusic.ai/acemusic/win/ACE-Step-1.5.7z` into `%LOCALAPPDATA%\Sonora Studio\ACE-Step-1.5`. You can also point that button at a folder you already have. The package does not contain the weights. When Sonora starts `api_server.py`, ACE-Step downloads them from Hugging Face. The launch uses CPU offload and the `acestep-5Hz-lm-0.6B` language model, the same small-VRAM defaults as the earlier local build. If port 8001 is taken by something else, Sonora uses the next free port through 8010. It reuses an ACE-Step that is already healthy, and it stops only the process it started when the window closes. The code is MIT. The weight repositories are tagged MIT; see `LICENSES/THIRD_PARTY.md` for the open confirmation question.
+- **ACE Music v1 Flash** is optional and is never downloaded. If `acemusic.exe` is already on the PC, Sonora finds it and can start it. If ACE-Step is not installed and Flash is, Sonora switches to Flash so generation works. The installer never downloads `acemusic.exe` or the Flash weights. Flash's Community License needs a separate written permission before anyone redistributes those weights. The Generate page shows the required ACE Music link when Flash is selected.
+
+If the selected engine is down, the Generate page says so in plain language and offers **Start**, **Set up ACE-Step**, and **Switch to Flash** when that copy is installed. The startup log is on the same page.
 - Caption limits follow the engine. Flash shares one 4096-character budget between the description and the lyrics. ACE-Step 1.5 sends them as separate fields, up to 4096 and 10000 characters, without the old 75-character music-direction cap. `vocalLanguage` is sent to ACE-Step and written into the Flash caption.
 
 When ACE-Step 1.5 **base** is the loaded model, Edit can run Extract, Lego, and Complete. Turbo does not implement those tasks.
@@ -35,7 +37,7 @@ Publish opens a checklist for **AethrMusik** (primary), DistroKid, YouTube, Soun
 
 Build `dist/SonoraStudio.exe` with `pyinstaller --noconfirm sonora.spec`, then `dist/SonoraStudioSetup.exe` with `pyinstaller --noconfirm --distpath dist --workpath build/sonora_setup sonora_setup_installer.spec`. The per-user installer does not need an administrator. It checks or installs Microsoft's signed WebView2 Evergreen Runtime, copies the LGPL FFmpeg runtime and `LICENSES/THIRD_PARTY.md`, and creates Start menu and optional desktop shortcuts.
 
-It does **not** download ACE-Step, ACE Music Flash, or Demucs. Songs still default to `%USERPROFILE%\Music\Sonora`. Existing `config.json` keys, including an older Flash path, are left in place.
+It does **not** bundle ACE-Step, ACE Music Flash, or model weights. The app downloads the official ACE-Step package later, from inside the studio. Songs still default to `%USERPROFILE%\Music\Sonora`. Existing `config.json` keys, including an older Flash path, are left in place.
 
 `python sonora_setup.py` prints a read-only readiness report. `python sonora_setup.py --json` emits JSON. Development startup is `start-sonora.bat` (Windows, Python 3.14 with pywebview). The bridge also runs on its own with `python app_server.py` for UI work.
 
@@ -57,12 +59,12 @@ Optional stems, CPU wheels only:
 pip install -r requirements-stems.txt
 ```
 
-Tests mock the music engines. They do not run GPU generation. They cover caption limits, vocal language, library titles, delete, cancel, 320 kbps MP3, loudness, tags, the release zip, and the Aethr manual publish plan.
+Tests mock the music engines, subprocess launches, and the ACE-Step download. They do not run GPU generation or download the package. They cover caption limits, vocal language, library titles, delete, cancel, 320 kbps MP3, loudness, tags, the release zip, the Aethr plan, friendly connection errors, the 0.6B offload launch, a busy port, and Flash startup without a download URL.
 
 On Windows, after installing:
 
 1. Launch Sonora Studio. The window should open even if no engine is running.
-2. Write a short lyric and open Generate. ACE-Step should be selected. Start ACE-Step's API, or switch to Flash only if you installed it yourself.
+2. Write a short lyric and open Generate. If Flash is already installed, Sonora starts that copy. Otherwise press Set up ACE-Step and wait until the log says the server is up. A refused connection should say "ACE-Step isn't running," with Start, Set up ACE-Step, and Switch to Flash.
 3. Generate one take. Confirm the library shows the title you typed, not only the filename.
 4. Open Edit, measure loudness, preview the master, and save it as a new WAV.
 5. If you opt into Demucs, separate on CPU and mute a stem, then save the mix.
