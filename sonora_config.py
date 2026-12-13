@@ -20,7 +20,7 @@ def _settings_path() -> Path:
     return _local_app_data() / "Sonora Studio" / "config.json"
 
 
-def _load_settings() -> dict[str, str]:
+def read_settings() -> dict:
     try:
         data = json.loads(_settings_path().read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
@@ -28,7 +28,23 @@ def _load_settings() -> dict[str, str]:
         return {}
 
 
-_SETTINGS = _load_settings()
+def write_settings(updates: dict) -> dict:
+    """Merge keys into the per-user config without dropping settings Sonora does not edit."""
+    current = read_settings()
+    for key, value in updates.items():
+        if value is None:
+            current.pop(key, None)
+        else:
+            current[key] = value
+    path = _settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+    return current
+
+
+_SETTINGS = read_settings()
 
 
 def configured_path(name: str, default: Path, setting: str | None = None) -> Path:

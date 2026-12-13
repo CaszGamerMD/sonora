@@ -10,6 +10,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+secrets.json
 *.log
 *.mp3
 *.wav

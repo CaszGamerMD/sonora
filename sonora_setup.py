@@ -1,4 +1,4 @@
-"""Read-only prerequisite checker for the Sonora ACE Music Flash app."""
+"""Read-only prerequisite checker for Sonora Studio."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from sonora_config import APP_DIR, FLASH_EXE, FLASH_INSTALL_DIR, LOG_DIR, MODEL_
 
 FLASH_PORTS = range(23765, 23785)
 BRIDGE_PORTS = range(5174, 5200)
-BRIDGE_VERSION = 15
+BRIDGE_VERSION = 16
 LANGUAGE_MODELS = ("lm-int4", "lm-int8", "lm", "lm-fp8", "lm-mxfp8")
 
 
@@ -66,16 +66,17 @@ def check_environment() -> dict[str, Any]:
         except (OSError, subprocess.SubprocessError) as error:
             cli_ready = False
             cli_detail = f"{cli_detail} ({error})"
-    checks.append(result("ACE Music Flash CLI", "ready" if cli_ready else "missing", cli_detail))
+    checks.append(result("ACE Music Flash CLI (optional, not bundled)", "ready" if cli_ready else "not installed", cli_detail, required=False))
 
     shared_ready = all(directory_has_model_file(MODEL_DIR / name) for name in ("dit", "decoder"))
     language_ready = any(directory_has_model_file(MODEL_DIR / name) for name in LANGUAGE_MODELS)
     models_ready = shared_ready and language_ready
     found = [name for name in ("dit", "decoder", *LANGUAGE_MODELS) if directory_has_model_file(MODEL_DIR / name)]
     checks.append(result(
-        "ACE Music Flash model weights",
-        "ready" if models_ready else "missing",
-        f"Found {', '.join(found) if found else 'no model folders'} under {MODEL_DIR}; requires dit, decoder, and a language-model precision.",
+        "ACE Music Flash model weights (optional, not bundled)",
+        "ready" if models_ready else "not installed",
+        f"Found {', '.join(found) if found else 'no model folders'} under {MODEL_DIR}. Sonora does not download these.",
+        required=False,
     ))
 
     disk_path = discover_disk_path(MODEL_DIR)
@@ -84,7 +85,8 @@ def check_environment() -> dict[str, Any]:
         checks.append(result(
             "Model storage space",
             "ready" if free_gb >= 15 else "low",
-            f"{free_gb:.1f} GB free at {disk_path}; keep at least 15 GB free before first-run model setup.",
+            f"{free_gb:.1f} GB free at {disk_path}. Only needed if you choose to download an engine yourself.",
+            required=False,
         ))
     except OSError as error:
         checks.append(result("Model storage space", "unknown", str(error)))
@@ -99,7 +101,8 @@ def check_environment() -> dict[str, Any]:
             checks.append(result(
                 name,
                 "ready" if free_gb >= 10 else "low",
-                f"{free_gb:.1f} GB free for {location}; allow at least 10 GB for first-run inference setup.",
+                f"{free_gb:.1f} GB free for {location}. Only used if you run ACE Music Flash yourself.",
+                required=False,
             ))
         except OSError as error:
             checks.append(result(name, "unknown", str(error)))
@@ -133,7 +136,7 @@ def check_environment() -> dict[str, Any]:
     bridge = None
     for port in BRIDGE_PORTS:
         candidate = get_json(f"http://127.0.0.1:{port}/api/status")
-        if candidate and candidate.get("engine") == "ACE Music v1 Flash":
+        if candidate and candidate.get("bridgeVersion"):
             bridge = candidate
             break
     if bridge is None:
@@ -171,7 +174,7 @@ def check_environment() -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Check whether this PC is ready to run Sonora and ACE Music Flash locally.")
+    parser = argparse.ArgumentParser(description="Check whether this PC can open Sonora. Engines and stem weights are optional.")
     parser.add_argument("--json", action="store_true", help="Print machine-readable setup results.")
     args = parser.parse_args()
     report = check_environment()

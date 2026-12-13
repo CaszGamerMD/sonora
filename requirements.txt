@@ -1,0 +1,5 @@
+numpy>=1.26
+scipy>=1.11
+soundfile>=0.12
+mutagen>=1.47
+pywebview==6.2.1

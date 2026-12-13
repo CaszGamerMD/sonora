@@ -14,7 +14,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from sonora_config import APP_DIR as ROOT, FLASH_EXE, FLASH_INSTALL_DIR, LOG_DIR, MODEL_DIR, OUTPUT_DIR, USER_DATA_DIR
+from sonora_config import APP_DIR as ROOT, FLASH_EXE, FLASH_INSTALL_DIR, LOG_DIR, MODEL_DIR, USER_DATA_DIR
 
 FLASH_PORTS = range(23765, 23785)
 BRIDGE_PORTS = range(5174, 5200)
@@ -210,7 +210,7 @@ def select_bridge_port() -> tuple[int, dict | None]:
         if not port_is_open(port):
             return port, None
         status = get_json(f"http://127.0.0.1:{port}/api/status", timeout=0.5)
-        if status and status.get("engine") == "ACE Music v1 Flash" and int(status.get("bridgeVersion", 0) or 0) >= 15:
+        if status and int(status.get("bridgeVersion", 0) or 0) >= 16:
             return port, status
     raise RuntimeError("No free local Sonora port is available in 5174–5199. Existing services were left untouched.")
 
@@ -249,8 +249,8 @@ def ensure_flash_license() -> bool:
             "ACE Music v1 Flash model terms",
             "Sonora uses ACE Music v1 Flash model weights, which have a separate Community License Agreement and Acceptable Use Policy.\n\n"
             "Read the agreement before proceeding:\n" + FLASH_LICENSE_URL + "\n\n"
-            "By choosing Yes, you confirm that you have read and agree to the model terms for your local use. "
-            "This does not grant permission to distribute Sonora with the model or offer the generation app to others; a separate written license is required for that.",
+            "By choosing Yes, you confirm that you have read and agree to the model terms for your own local use. "
+            "Sonora does not distribute Flash. Offering Flash to other people as a music-generation app needs a separate written license from ACE Music.",
             parent=root,
         )
         if accepted:
@@ -351,9 +351,10 @@ def ensure_flash_service(status_window: StartupStatus) -> str:
     return host
 
 
-def setup_flash_environment(host: str, bridge_port: int) -> dict[str, str]:
+def setup_flash_environment(host: str | None, bridge_port: int) -> dict[str, str]:
     env = os.environ.copy()
-    env["ACEMUSIC_HOST"] = host
+    if host:
+        env["ACEMUSIC_HOST"] = host
     env["SONORA_PORT"] = str(bridge_port)
     env.setdefault("ACEMUSIC_RUNTIME_DIR", str(USER_DATA_DIR / "ACE Music Flash Runtime"))
     env.setdefault("UV_CACHE_DIR", str(USER_DATA_DIR / "ace-music-cache"))
@@ -493,23 +494,27 @@ def main() -> int:
         return 1
     print(f"WebView2 Runtime: {runtime_version}")
 
-    status_window = None
+    host = None
     try:
-        if not ensure_flash_license():
-            raise RuntimeError("The ACE Music v1 Flash model terms were not accepted. Sonora did not start the model service.")
-        host = flash_service_url()
-        if host is None:
-            status_window = StartupStatus()
-            host = ensure_flash_service(status_window)
+        from sonora_engines import active_engine_id
+        if active_engine_id() == "flash":
+            host = flash_service_url()
+            if host is None and FLASH_EXE.is_file():
+                if not ensure_flash_license():
+                    print("ACE Music Flash terms were not accepted. Sonora will open without starting Flash.")
+                else:
+                    status_window = StartupStatus()
+                    try:
+                        host = ensure_flash_service(status_window)
+                    finally:
+                        status_window.close()
+            elif host is None:
+                print(f"ACE Music Flash is the selected engine, but {FLASH_EXE} is not installed. Sonora will open without it.")
+        else:
+            print("ACE-Step 1.5 is the selected engine. Sonora does not download it. Start its API on 127.0.0.1:8001, or change the address in Generate.")
     except Exception as error:
-        if status_window is not None:
-            status_window.close()
-        print(f"ACE Music Flash startup failed: {error}")
-        show_message("ACE Music Flash startup", f"{error}\n\nLogs: {LOG_DIR}", error=True)
-        return 1
-    finally:
-        if status_window is not None:
-            status_window.close()
+        print(f"Music engine startup failed: {error}")
+        show_message("Music engine", f"{error}\n\nSonora will still open so you can edit and export.\n\nLogs: {LOG_DIR}", error=True)
 
     try:
         bridge_port, bridge = select_bridge_port()
@@ -535,7 +540,7 @@ def main() -> int:
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             bridge = get_json(f"http://127.0.0.1:{bridge_port}/api/status")
-            if bridge is not None and bridge.get("bridgeVersion", 0) >= 15:
+            if bridge is not None and int(bridge.get("bridgeVersion", 0) or 0) >= 16:
                 break
             if bridge_process.poll() is not None:
                 print("The Sonora local bridge stopped during startup.")
@@ -545,11 +550,8 @@ def main() -> int:
         else:
             print(f"The Sonora local bridge did not start on 127.0.0.1:{bridge_port}.")
             return 1
-    if int(bridge.get("bridgeVersion", 0) or 0) < 15:
+    if int(bridge.get("bridgeVersion", 0) or 0) < 16:
         print("The current Sonora bridge is outdated; it was left untouched. Select another free local bridge port and restart.")
-        return 1
-    if not bridge.get("ok"):
-        print("ACE Music Flash is not ready yet. Check the ACE Music Flash log in the Sonora logs folder and relaunch.")
         return 1
 
     print("Sonora Studio is running locally. Close its window to leave the app.")
