@@ -11,7 +11,7 @@ Sonora Studio's own application code is distributed by its owner under the terms
 | Sonora application | UI, local bridge, installer | Owner's repository terms | Yes, without the models below |
 | FFmpeg 8.1.3 shared build | `third_party/ffmpeg-lgpl/` | LGPL v2.1 or later | Yes, with the source, patches, and license texts already in that folder |
 | LAME 4.1 (`libmp3lame`) | Shared DLL beside FFmpeg | GNU LGPL v2 (LAME's notice) | Yes, when the LGPL obligations and LAME acknowledgement are kept |
-| Python libraries installed with the app (mutagen, NumPy, SciPy, soundfile, pywebview) | Only if the packager installs them into the build | Their own permissive licenses (BSD, MIT, and similar) | Yes, keep their notices |
+| Python libraries installed with the app (mutagen, NumPy, SciPy, soundfile, pywebview, miniaudio) | Only if the packager installs them into the build | Their own permissive licenses (BSD, MIT, and similar). miniaudio is MIT. | Yes, keep their notices |
 
 FFmpeg in this tree was built with GPL, version-3, nonfree, and autodetection disabled. It is an LGPL build. The DLLs sit in a replaceable `ffmpeg/` folder next to the app so a recipient can swap them, which is what the LGPL requires. Corresponding source archives and the patches used to build them are in `third_party/ffmpeg-lgpl/`. LAME asks for a credit and a link to https://lame.sourceforge.io/. MP3 patent claims that used to restrict LAME have expired in the jurisdictions that published those expirations; confirm the jurisdiction you ship to.
 

@@ -71,6 +71,10 @@ pip install -r requirements-stems.txt
 
 Tests mock the music engines, subprocess launches, and the ACE-Step download. They do not run GPU generation or download the package. They cover caption limits, vocal language, library titles, delete, cancel, 320 kbps MP3, loudness, tags, the release zip, the Aethr plan, friendly connection errors, the 0.6B offload launch, a busy port, and Flash startup without a download URL.
 
+Playback runs in Sonora's own process through WASAPI on Windows, using miniaudio. WebView2's player is a different process (`msedgewebview2.exe`), and Discord's window share only hears the process that owns the shared window, so the page's `<audio>` element never showed up in that capture. The song player, takes, stem mix, sample preview, and master preview now open the sound device inside Sonora. There isn't a reliable WebView2 switch that moves that audio session into the host process; forcing Chromium's audio service in-process still leaves it inside `msedgewebview2.exe`.
+
+To verify in Discord on Windows: install this build, play a song, share the Sonora window (not the whole screen), and turn on the window's audio. You should hear the song, and the Windows volume mixer should list Sonora Studio rather than only Microsoft Edge WebView2. Mute, seek, and the stem mixer's mute, solo, and volume should follow what you hear. Then share a different window and confirm Sonora's audio is not coming from that share.
+
 On Windows, after installing:
 
 1. Launch Sonora Studio. The window should open even if no engine is running.

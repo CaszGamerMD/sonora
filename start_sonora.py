@@ -366,6 +366,18 @@ class SonoraBridge:
         self.port = port
         self._window = None
 
+    def playback(self, payload) -> dict:
+        """Play in this process so Discord's window share hears Sonora."""
+        import sonora_playback
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if not isinstance(payload, dict):
+            return {"error": "Invalid playback request."}
+        try:
+            return sonora_playback.handle_command(payload)
+        except sonora_playback.PlaybackError as error:
+            return {"error": str(error)}
+
     def save_mp3(self, filename: str) -> dict:
         import tkinter as tk
         from tkinter import filedialog
