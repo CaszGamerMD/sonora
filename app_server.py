@@ -641,7 +641,10 @@ def main() -> None:
     import atexit
     import sonora_runtime
     atexit.register(sonora_runtime.stop_owned_engines)
-    threading.Thread(target=sonora_runtime.autostart, name="sonora-engine-autostart", daemon=True).start()
+    # The desktop launcher already starts the engine. A second autostart here
+    # raced that one and looked like a double launch.
+    if os.environ.get("SONORA_SKIP_ENGINE_AUTOSTART") != "1":
+        threading.Thread(target=sonora_runtime.autostart, name="sonora-engine-autostart", daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), SonoraHandler)
     server.daemon_threads = True
     print(f"Sonora local studio: http://{HOST}:{PORT}")

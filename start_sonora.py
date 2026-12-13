@@ -20,6 +20,8 @@ from sonora_config import APP_DIR as ROOT, FLASH_EXE, FLASH_INSTALL_DIR, LOG_DIR
 
 FLASH_PORTS = range(23765, 23785)
 BRIDGE_PORTS = range(5174, 5200)
+BRIDGE_START_SECONDS = 120
+BRIDGE_PHASE = "Starting the Sonora engine bridge…"
 FLASH_WORK_DIR = USER_DATA_DIR / "flash-sessions"
 FLASH_LICENSE_URL = "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash"
 SAFE_CLOSE_NOTE = "Closing this window is safe. Downloads stop, and the next launch resumes them."
@@ -112,22 +114,26 @@ def start_logged_process(name: str, command: list[str], *, cwd: Path, env: dict[
         )
 
 
-def show_message(title: str, message: str, *, error: bool = False) -> None:
+def show_message(title: str, message: str, *, error: bool = False, parent=None) -> None:
     close_boot_splash()
     try:
         import tkinter as tk
         from tkinter import messagebox
 
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
+        own_root = parent is None
+        root = parent
+        if own_root:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
         try:
             if error:
                 messagebox.showerror(title, message, parent=root)
             else:
                 messagebox.showinfo(title, message, parent=root)
         finally:
-            root.destroy()
+            if own_root and root is not None:
+                root.destroy()
     except Exception:
         print(f"{title}: {message}")
 
@@ -329,6 +335,14 @@ def flash_service_url() -> str | None:
 
 
 def select_bridge_port() -> tuple[int, dict | None]:
+    from sonora_instance import reclaim_owned_bridge
+
+    def probe(port: int):
+        return get_json(f"http://127.0.0.1:{port}/api/status", timeout=0.5)
+
+    reclaimed = reclaim_owned_bridge(probe)
+    if reclaimed:
+        return int(reclaimed["port"]), reclaimed["status"]
     for port in BRIDGE_PORTS:
         if not port_is_open(port):
             return port, None
@@ -622,6 +636,26 @@ class SonoraBridge:
             return {"ok": False, "cancelled": False, "error": f"Couldn't save the MP3: {error}"}
 
 
+def bridge_failure_message(port: int, reason: str) -> str:
+    import sonora_runtime
+    tail = sonora_runtime.log_tail("sonora-bridge.log", 24)
+    detail = tail or "The bridge log has no output yet."
+    return f"{reason}\n\n{detail}\n\nLog: {LOG_DIR / 'sonora-bridge.log'}"
+
+
+def stop_bridge_process(process) -> None:
+    from sonora_instance import forget_bridge, terminate_tree
+    if process is None:
+        return
+    if process.poll() is None:
+        terminate_tree(process.pid)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+    forget_bridge()
+
+
 def main() -> int:
     if "--self-test" in sys.argv[1:] or "--bridge" in sys.argv[1:]:
         close_boot_splash()
@@ -662,6 +696,12 @@ def main() -> int:
             show_message("Sonora Studio", f"The local Sonora bridge could not start.\n\n{error}", error=True)
             return 1
 
+    from sonora_instance import claim_gui_instance, focus_running_window
+    if not claim_gui_instance():
+        if not focus_running_window():
+            show_message("Sonora Studio", "Sonora Studio is already running.")
+        return 0
+
     try:
         configure_launch_log()
     except OSError:
@@ -672,7 +712,17 @@ def main() -> int:
     if not getattr(sys, "frozen", False) and sys.version_info < (3, 14):
         print("Sonora desktop needs Python 3.14 with pywebview installed.")
         return 1
+    from sonora_engines import active_engine_id
+    flash_terms_ok = True
+    if active_engine_id() == "flash" and FLASH_EXE.is_file() and flash_service_url() is None:
+        flash_terms_ok = ensure_flash_license()
+        if not flash_terms_ok:
+            print("ACE Music Flash terms were not accepted. Sonora will open without starting Flash.")
+    # Onedir has no PyInstaller splash. This window is up before the slow imports.
+    status = StartupStatus()
     try:
+        status.set_phase("Starting Sonora")
+        status.update()
         import webview
     except Exception as error:
         message = (
@@ -680,7 +730,8 @@ def main() -> int:
             "If this mentions pythonnet, CLR, or pywebview, the app package may be incomplete."
         )
         print(f"{message}\n{type(error).__name__}: {error}")
-        show_message("Sonora desktop startup failed", f"{message}\n\n{type(error).__name__}: {error}\n\nLog: {LOG_DIR / 'launcher.log'}", error=True)
+        show_message("Sonora desktop startup failed", f"{message}\n\n{type(error).__name__}: {error}\n\nLog: {LOG_DIR / 'launcher.log'}", error=True, parent=status.root)
+        status.close()
         return 1
 
     runtime_version = webview2_runtime_version()
@@ -695,7 +746,9 @@ def main() -> int:
             f"{message}\n\nDownload: https://developer.microsoft.com/microsoft-edge/webview2/\n\n"
             f"After installing, check the log here if Sonora still won't open:\n{LOG_DIR / 'launcher.log'}",
             error=True,
+            parent=status.root,
         )
+        status.close()
         return 1
     print(f"WebView2 Runtime: {runtime_version}")
 
@@ -706,39 +759,35 @@ def main() -> int:
         if active_engine_id() == "flash":
             host = flash_service_url()
             if host is None and FLASH_EXE.is_file():
-                if not ensure_flash_license():
-                    print("ACE Music Flash terms were not accepted. Sonora will open without starting Flash.")
+                if flash_terms_ok:
+                    host = ensure_flash_service(status)
                 else:
-                    status_window = StartupStatus()
-                    try:
-                        host = ensure_flash_service(status_window)
-                    finally:
-                        status_window.close()
+                    print("ACE Music Flash terms were not accepted. Sonora will open without starting Flash.")
             elif host is None:
                 print(f"ACE Music Flash is the selected engine, but {FLASH_EXE} is not installed. Sonora will open without it.")
                 sonora_runtime.autostart()
         elif sonora_runtime.describe_engines()["acestep"]["ready"]:
             print("ACE-Step is already running.")
         else:
-            status_window = StartupStatus()
-            try:
-                run_acestep_first_launch(status_window)
-            finally:
-                status_window.close()
+            run_acestep_first_launch(status)
             print("ACE-Step startup finished. Sonora will open.")
     except sonora_runtime.SetupCancelled:
         print("Startup window closed. Sonora will open, and the next launch resumes downloads.")
+        status.cancelled = False
+        status.cancel_event.clear()
     except Exception as error:
         print(f"Music engine startup failed: {error}")
-        show_message("Music engine", f"{error}\n\nSonora will still open so you can edit and export.\n\nLogs: {LOG_DIR}", error=True)
+        show_message("Music engine", f"{error}\n\nSonora will still open so you can edit and export.\n\nLogs: {LOG_DIR}", error=True, parent=status.root)
 
     try:
         bridge_port, bridge = select_bridge_port()
     except RuntimeError as error:
-        show_message("Sonora startup", str(error), error=True)
+        show_message("Sonora startup", str(error), error=True, parent=status.root)
+        status.close()
         return 1
     studio_url = f"http://127.0.0.1:{bridge_port}/"
     env = setup_flash_environment(host, bridge_port)
+    env["SONORA_SKIP_ENGINE_AUTOSTART"] = "1"
     bridge_process = None
     if bridge is None:
         if getattr(sys, "frozen", False):
@@ -747,31 +796,59 @@ def main() -> int:
         else:
             bridge_command = [sys.executable, str(ROOT / "app_server.py")]
             bridge_cwd = ROOT
+        from sonora_instance import remember_bridge
         bridge_process = start_logged_process(
             "sonora-bridge.log",
             bridge_command,
             cwd=bridge_cwd,
             env=env,
         )
-        deadline = time.monotonic() + 20
+        remember_bridge(bridge_process.pid, bridge_port)
+        status.set_phase(BRIDGE_PHASE, log_name="sonora-bridge.log")
+        deadline = time.monotonic() + BRIDGE_START_SECONDS
         while time.monotonic() < deadline:
+            if not status.update():
+                print("Startup window closed while the bridge was starting.")
+                stop_bridge_process(bridge_process)
+                status.close()
+                return 0
             bridge = get_json(f"http://127.0.0.1:{bridge_port}/api/status")
             if bridge is not None and int(bridge.get("bridgeVersion", 0) or 0) >= 16:
                 break
             if bridge_process.poll() is not None:
                 print("The Sonora local bridge stopped during startup.")
-                show_message("Sonora startup", f"The local bridge stopped during startup.\n\nLogs: {LOG_DIR / 'sonora-bridge.log'}", error=True)
+                show_message(
+                    "Sonora startup",
+                    bridge_failure_message(bridge_port, f"The local bridge stopped before it was ready on 127.0.0.1:{bridge_port}."),
+                    error=True,
+                    parent=status.root,
+                )
+                stop_bridge_process(bridge_process)
+                status.close()
                 return 1
             time.sleep(0.25)
         else:
             print(f"The Sonora local bridge did not start on 127.0.0.1:{bridge_port}.")
-            close_boot_splash()
+            show_message(
+                "Sonora startup",
+                bridge_failure_message(bridge_port, f"The local bridge did not start on 127.0.0.1:{bridge_port} within {BRIDGE_START_SECONDS} seconds."),
+                error=True,
+                parent=status.root,
+            )
+            stop_bridge_process(bridge_process)
+            status.close()
             return 1
-    if int(bridge.get("bridgeVersion", 0) or 0) < 16:
-        print("The current Sonora bridge is outdated; it was left untouched. Select another free local bridge port and restart.")
-        close_boot_splash()
+    if bridge is None or int(bridge.get("bridgeVersion", 0) or 0) < 16:
+        show_message(
+            "Sonora startup",
+            bridge_failure_message(bridge_port, "The Sonora bridge on this port is an older copy. Quit that copy, then open Sonora again."),
+            error=True,
+            parent=status.root,
+        )
+        status.close()
         return 1
 
+    status.close()
     print("Sonora Studio is running locally. Close its window to leave the app.")
     bridge_api = SonoraBridge(bridge_port)
     try:
@@ -801,12 +878,9 @@ def main() -> int:
             sonora_runtime.stop_owned_engines()
         except Exception:
             pass
-        if bridge_process is not None and bridge_process.poll() is None:
-            bridge_process.terminate()
-            try:
-                bridge_process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                bridge_process.kill()
+        from sonora_instance import stop_recorded_bridge
+        stop_bridge_process(bridge_process)
+        stop_recorded_bridge()
     return 0
 
 

@@ -10,7 +10,7 @@ Installers are published on [GitHub Releases](https://github.com/CaszGamerMD/son
 
 Windows SmartScreen may say “Windows protected your PC” because these builds are not code-signed. Choose **More info**, then **Run anyway**. Code signing is an optional later step. This repository does not store a certificate or any signing secret.
 
-**SonoraStudio-portable.zip** is the same app, FFmpeg, and license files without the setup window. Unzip it and run `SonoraStudio.exe`.
+**SonoraStudio-portable.zip** is the same app, FFmpeg, and license files without the setup window. Unzip it and run `SonoraStudio\SonoraStudio.exe`.
 
 Every push and pull request builds these files in GitHub Actions. A version tag publishes them on a Release. See [Cutting a release](#cutting-a-release).
 
@@ -47,7 +47,7 @@ Publish opens a checklist for **AethrMusik** (primary), DistroKid, YouTube, Soun
 
 ## Windows app and installer
 
-Build `dist/SonoraStudio.exe` with `pyinstaller --noconfirm sonora.spec`, then `dist/SonoraSetup.exe` with `pyinstaller --noconfirm --distpath dist --workpath build/sonora_setup sonora_setup_installer.spec`. Both are onefile executables. Each shows a splash as soon as it starts, while that archive unpacks, and closes the splash when its window appears. Task Manager names them **Sonora Setup** and **Sonora Studio**. The per-user installer does not need an administrator. It checks or installs Microsoft's signed WebView2 Evergreen Runtime, copies the LGPL FFmpeg runtime and `LICENSES/THIRD_PARTY.md`, and creates Start menu and optional desktop shortcuts. A checkbox can open Sonora afterward and start the ACE-Step download. GitHub Actions does this build on `windows-latest`; see `.github/workflows/windows-installer.yml`.
+Build the `dist/SonoraStudio` folder with `pyinstaller --noconfirm sonora.spec`, then `dist/SonoraSetup.exe` with `pyinstaller --noconfirm --distpath dist --workpath build/sonora_setup sonora_setup_installer.spec`. Sonora Studio is a folder build: launching it does not unpack into a temporary directory, and the local bridge is another run of that same exe rather than a second full extract. The setup program is still one file and shows its splash immediately. Sonora Studio opens a status window instead. Task Manager names them **Sonora Setup** and **Sonora Studio**. An upgrade removes a previous one-file `SonoraStudio.exe` so shortcuts open the exe inside the new folder. The per-user installer does not need an administrator. It checks or installs Microsoft's signed WebView2 Evergreen Runtime, copies the LGPL FFmpeg runtime and `LICENSES/THIRD_PARTY.md`, and creates Start menu and optional desktop shortcuts. A checkbox can open Sonora afterward and start the ACE-Step download. GitHub Actions does this build on `windows-latest`; see `.github/workflows/windows-installer.yml`.
 
 It does **not** bundle ACE-Step, ACE Music Flash, or model weights. The app downloads the official ACE-Step package later, from inside the studio. Songs still default to `%USERPROFILE%\Music\Sonora`. Existing `config.json` keys, including an older Flash path, are left in place.
 

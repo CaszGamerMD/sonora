@@ -52,23 +52,15 @@ a = Analysis(
     optimize=1,
 )
 pyz = PYZ(a.pure)
-# The PNG already says "Starting Sonora Studio…". Leave text_pos unset so the
-# bootloader does not cover that sentence with extraction progress.
-splash = Splash(
-    str(root / "assets" / "sonora-studio-splash.png"),
-    binaries=a.binaries,
-    datas=a.datas,
-    always_on_top=True,
-    minify_script=True,
-)
+# Onedir: the exe and _internal folder stay on disk. Launching does not unpack
+# a second copy into %TEMP%\_MEI…, and the bridge child does not re-extract.
+# A splash screen only works for onefile builds, so the Tk startup window is
+# what appears immediately instead.
 exe = EXE(
     pyz,
     a.scripts,
-    splash,
-    splash.binaries,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="SonoraStudio",
     debug=False,
     bootloader_ignore_signals=False,
@@ -82,4 +74,13 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+)
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="SonoraStudio",
 )

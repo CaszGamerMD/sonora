@@ -317,49 +317,74 @@ Set-ItemProperty -Path $key -Name NoRepair -Value 1 -Type DWord
     temporary.unlink(missing_ok=True)
 
 
+def installed_app_exe(app_target: Path) -> Path:
+    """The onedir executable. Shortcuts and 'open after install' use this path."""
+    return app_target / "SonoraStudio" / "SonoraStudio.exe"
+
+
+def retire_legacy_onefile(app_target: Path) -> bool:
+    """Remove a previous onefile SonoraStudio.exe so shortcuts cannot launch it."""
+    legacy = app_target / "SonoraStudio.exe"
+    if not legacy.is_file():
+        return False
+    try:
+        legacy.unlink()
+    except OSError as error:
+        raise RuntimeError(
+            "Close Sonora Studio, then run setup again. The previous one-file SonoraStudio.exe is still in use:\n"
+            f"{legacy}\n{error}"
+        ) from error
+    return True
+
+
+def install_app_folder(bundled_dir: Path, app_target: Path) -> Path:
+    """Copy the onedir build into the install folder and drop a leftover onefile exe."""
+    if not (bundled_dir / "SonoraStudio.exe").is_file():
+        raise RuntimeError("The installer package is missing its bundled Sonora application. Rebuild the setup file and try again.")
+    app_target.mkdir(parents=True, exist_ok=True)
+    retire_legacy_onefile(app_target)
+    destination = app_target / "SonoraStudio"
+    if destination.exists():
+        shutil.rmtree(destination)
+    shutil.copytree(bundled_dir, destination)
+    return destination / "SonoraStudio.exe"
+
+
 def install_worker(app_target: Path, output_target: Path, desktop: bool, setup_acestep: bool, events: queue.Queue, cancelled: threading.Event, flash_target: Path | None = None, model_target: Path | None = None) -> None:
     try:
         APP_DATA.mkdir(parents=True, exist_ok=True)
         install_webview2_runtime(events.put, cancelled)
         events.put(("status", "This installer does not include a music engine or model weights."))
         app_target.mkdir(parents=True, exist_ok=True)
-        existing_app = app_target / "SonoraStudio.exe"
-        if existing_app.exists() and (not existing_app.is_file() or not os.access(existing_app, os.W_OK)):
-            raise RuntimeError(f"The existing Sonora application can't be replaced. Close Sonora Studio and check permissions:\n{existing_app}")
         events.put(("status", "Installing Sonora and saving the per-user settings…"))
         if cancelled.is_set():
             raise RuntimeError("Setup was cancelled before installing Sonora.")
         bundle_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
-        bundled_app = bundle_root / "SonoraStudio.exe"
-        if not bundled_app.is_file():
-            raise RuntimeError("The installer package is missing its bundled Sonora application. Rebuild the setup file and try again.")
         verify_ffmpeg_bundle(bundle_root)
-        app_path = app_target / "SonoraStudio.exe"
-        temporary_app = app_target / "SonoraStudio.exe.new"
-        try:
-            shutil.copy2(bundled_app, temporary_app)
-            os.replace(temporary_app, app_path)
-            bundled_ffmpeg = bundle_root / "ffmpeg"
-            target_ffmpeg = app_target / "ffmpeg"
-            if target_ffmpeg.exists():
-                shutil.rmtree(target_ffmpeg)
-            shutil.copytree(bundled_ffmpeg, target_ffmpeg)
-            bundled_licenses = bundle_root / "licenses" / "ffmpeg-lgpl"
-            target_licenses = app_target / "licenses" / "ffmpeg-lgpl"
-            if target_licenses.exists():
-                shutil.rmtree(target_licenses)
-            shutil.copytree(bundled_licenses, target_licenses)
-            notice = bundle_root / "LICENSES" / "THIRD_PARTY.md"
-            if notice.is_file():
-                notice_dir = app_target / "LICENSES"
-                notice_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(notice, notice_dir / "THIRD_PARTY.md")
-        finally:
-            temporary_app.unlink(missing_ok=True)
+        app_path = install_app_folder(bundle_root / "SonoraStudio", app_target)
+        app_dir = app_path.parent
+        bundled_ffmpeg = bundle_root / "ffmpeg"
+        target_ffmpeg = app_dir / "ffmpeg"
+        if target_ffmpeg.exists():
+            shutil.rmtree(target_ffmpeg)
+        shutil.copytree(bundled_ffmpeg, target_ffmpeg)
+        stale_ffmpeg = app_target / "ffmpeg"
+        if stale_ffmpeg.is_dir() and stale_ffmpeg != target_ffmpeg:
+            shutil.rmtree(stale_ffmpeg, ignore_errors=True)
+        bundled_licenses = bundle_root / "licenses" / "ffmpeg-lgpl"
+        target_licenses = app_dir / "licenses" / "ffmpeg-lgpl"
+        if target_licenses.exists():
+            shutil.rmtree(target_licenses)
+        shutil.copytree(bundled_licenses, target_licenses)
+        notice = bundle_root / "LICENSES" / "THIRD_PARTY.md"
+        if notice.is_file():
+            notice_dir = app_dir / "LICENSES"
+            notice_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(notice, notice_dir / "THIRD_PARTY.md")
         output_target.mkdir(parents=True, exist_ok=True)
         save_settings(output_target, flash_install_dir=flash_target, models_dir=model_target, setup_acestep=setup_acestep)
         write_uninstaller(app_target, app_path, desktop=desktop)
-        create_shortcuts(app_path, app_target, desktop=desktop)
+        create_shortcuts(app_path, app_dir, desktop=desktop)
         events.put(("complete", str(app_path), setup_acestep))
     except Exception as error:
         events.put(("error", str(error)))
@@ -545,7 +570,7 @@ def main() -> int:
     if "--self-test" in sys.argv:
         close_boot_splash()
         bundle_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
-        bundled_app = bundle_root / "SonoraStudio.exe"
+        bundled_app = bundle_root / "SonoraStudio" / "SonoraStudio.exe"
         if not bundled_app.is_file():
             return 1
         try:
