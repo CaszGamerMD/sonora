@@ -349,6 +349,7 @@ class StudioMixin:
             "/api/publish": self.publish_song,
             "/api/publish/aethr-key": self.save_aethr_key,
             "/api/stems/install": self.install_stems,
+            "/api/playback": self.playback_command,
             "/api/engines/acestep/setup": self.setup_acestep_engine,
             "/api/engines/acestep/start": self.start_acestep_engine,
             "/api/engines/flash/start": self.start_flash_engine,
@@ -365,7 +366,7 @@ class StudioMixin:
 
     def _send_known(self, error: Exception) -> None:
         from app_server import BridgeError
-        if isinstance(error, (BridgeError, EngineError, sonora_audio.AudioError)):
+        if isinstance(error, (BridgeError, EngineError, sonora_audio.AudioError, __import__("sonora_playback").PlaybackError)):
             body = {"error": str(error)}
             actions = getattr(error, "actions", None)
             if actions:
@@ -413,6 +414,14 @@ class StudioMixin:
             raise EngineError(f"{engine.display_name} does not polish prompts.", 501)
         data = engine.polish(payload)
         self.send_json({"caption": data.get("caption") or data.get("prompt") or "", "lyrics": data.get("lyrics") or "", "bpm": data.get("bpm"), "keyScale": data.get("key_scale") or "", "timeSignature": data.get("time_signature") or ""})
+
+    def playback_command(self) -> None:
+        import sonora_playback
+        payload = self.read_request_json(64_000)
+        try:
+            self.send_json(sonora_playback.handle_command(payload))
+        except sonora_playback.PlaybackError as error:
+            self.send_json({"error": str(error)}, error.status)
 
     def setup_acestep_engine(self) -> None:
         import sonora_runtime
@@ -669,7 +678,9 @@ class StudioMixin:
         audio, sample_rate = sonora_audio.read_audio(path)
         mastered, report = sonora_audio.apply_streaming_master(audio, sample_rate)
         if not payload.get("apply"):
-            self.send_json({"preview": True, **report, "filename": path.name})
+            preview = _output_dir() / ".sonora" / "preview-master.wav"
+            sonora_audio.write_wav(preview, mastered, sample_rate, subtype="PCM_24")
+            self.send_json({"preview": True, **report, "filename": path.name, "previewReady": True})
             return
         output = _output_dir()
         filename = f"{safe_song_name(path.stem)}-master-{uuid.uuid4().hex[:8]}.wav"

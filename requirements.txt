@@ -2,5 +2,6 @@ numpy>=1.26
 scipy>=1.11
 soundfile>=0.12
 mutagen>=1.47
+miniaudio>=1.61
 py7zr>=0.22
 pywebview==6.2.1

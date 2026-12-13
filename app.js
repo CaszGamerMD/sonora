@@ -44,7 +44,138 @@
   let queueShuffleState = false;
   let currentFilename = null;
   const playlistStorageKey = 'sonora-playlists-v1';
-  const audio = $('#audio-player');
+  const audioElement = $('#audio-player');
+  audioElement.muted = true;
+  $('#sample-audition').muted = true;
+
+  function engineCall(body) {
+    const desktop = window.pywebview?.api?.playback;
+    if (typeof desktop === 'function') {
+      const result = desktop(body);
+      return result && typeof result.then === 'function' ? result : Promise.resolve(result);
+    }
+    return fetch('/api/playback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then(async (response) => {
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Playback failed.');
+      return payload;
+    });
+  }
+
+  class SonoraTransport {
+    constructor(element) {
+      this.dataset = element.dataset;
+      this.paused = true;
+      this._time = 0;
+      this.duration = NaN;
+      this.volume = 0.8;
+      this.muted = false;
+      this._src = '';
+      this._listeners = {};
+      this._applying = false;
+      this._ended = false;
+    }
+    get src() { return this._src; }
+    set src(value) { this._src = value || ''; this._loaded = false; }
+    get currentTime() { return this._time; }
+    set currentTime(value) {
+      this._time = Number(value) || 0;
+      if (!this._applying) engineCall({ command: 'seek', seconds: this._time }).catch(() => {});
+    }
+    addEventListener(type, fn) { (this._listeners[type] || (this._listeners[type] = [])).push(fn); }
+    emit(type) { for (const fn of this._listeners[type] || []) fn(); }
+    removeAttribute(name) { if (name === 'src') { this.src = ''; this.duration = NaN; } }
+    load() {}
+    request() {
+      if (this.dataset.playbackSource === 'stems') {
+        return { command: 'stems', filename: this.dataset.stemSong || '', stems: window.SonoraStemMix || [], autoplay: false };
+      }
+      if (this.dataset.playbackSource === 'preview') return { command: 'load', source: 'preview', autoplay: false };
+      const sample = String(this._src).match(/\/api\/samples\/([^/]+)\/audio/);
+      if (sample) {
+        return {
+          command: 'load', source: 'sample', filename: decodeURIComponent(sample[1]), autoplay: false,
+          start: Number(this.dataset.sampleStart) || 0,
+          end: Number(this.dataset.sampleEnd) || undefined,
+          pitch: Number(this.dataset.samplePitch) || 0,
+          gain: (Number(this.dataset.sampleGain) || 100) / 100,
+        };
+      }
+      const song = String(this._src).match(/\/api\/audio\/([^?#]+)/);
+      if (!song) return null;
+      return { command: 'load', source: 'song', filename: decodeURIComponent(song[1]), autoplay: false };
+    }
+    async _ensureLoaded() {
+      const request = this.request();
+      if (!request) throw new Error('Nothing is loaded.');
+      const key = JSON.stringify(request);
+      if (this._loaded === key) return;
+      const state = await engineCall(request);
+      if (state.error) throw new Error(state.error);
+      this._apply(state);
+      this._loaded = key;
+      this.emit('loadedmetadata');
+    }
+    _apply(state) {
+      this._applying = true;
+      this._time = state.position || 0;
+      if (Number.isFinite(state.duration)) this.duration = state.duration;
+      this._applying = false;
+    }
+    async play() {
+      await this._ensureLoaded();
+      const state = await engineCall({ command: 'play' });
+      if (state.error) throw new Error(state.error);
+      this._apply(state);
+      this.paused = false;
+      this._ended = false;
+      this.emit('play');
+    }
+    pause() {
+      this.paused = true;
+      engineCall({ command: 'pause' }).catch(() => {});
+      this.emit('pause');
+    }
+    note(state) {
+      if (!state || state.error) return;
+      const wasPaused = this.paused;
+      this._apply(state);
+      if (state.playing && wasPaused) { this.paused = false; this.emit('play'); }
+      if (!state.playing && !wasPaused) { this.paused = true; this.emit('pause'); }
+      if (state.ended && !this._ended) { this._ended = true; this.paused = true; this.emit('ended'); }
+      else if (!state.ended) this._ended = false;
+      this.emit('timeupdate');
+      const level = $('#playback-level');
+      if (level) level.style.width = `${Math.min(100, Math.round((state.peak || 0) * 100))}%`;
+    }
+  }
+  const audio = new SonoraTransport(audioElement);
+  window.SonoraPlayback = {
+    playStems(filename, stems) {
+      audio.dataset.playbackSource = 'stems';
+      audio.dataset.stemSong = filename;
+      audio.dataset.libraryTrack = 'false';
+      window.SonoraStemMix = stems;
+      audio.src = `stems:${filename}`;
+      audio._loaded = false;
+      return audio.play().catch((error) => toast(error.message || 'Could not play these stems.'));
+    },
+    updateStems(stems) {
+      window.SonoraStemMix = stems;
+      if (audio.dataset.playbackSource !== 'stems') return Promise.resolve();
+      return engineCall({ command: 'gains', stems }).catch(() => {});
+    },
+    playPreview() {
+      audio.dataset.playbackSource = 'preview';
+      audio.dataset.libraryTrack = 'false';
+      audio.src = 'preview:master';
+      audio._loaded = false;
+      return audio.play().catch((error) => toast(error.message || 'Could not play the master preview.'));
+    },
+  };
   const volumeSlider = $('#volume-slider');
   const volumeValue = $('#volume-value');
   const volumeStorageKey = 'sonora-playback-volume-v1';
@@ -91,9 +222,12 @@
 
   function setPlaybackVolume(value, persist = true) {
     const volume = Math.max(0, Math.min(1, Number(value) || 0));
+    audio._applying = true;
     audio.volume = volume;
+    audio.muted = volume <= 0 ? audio.muted : false;
+    audio._applying = false;
+    engineCall({ command: 'volume', value: volume, muted: audio.muted }).catch(() => {});
     if (volume > 0) {
-      audio.muted = false;
       lastAudibleVolume = volume;
     }
     const percent = Math.round(volume * 100);
@@ -790,11 +924,16 @@
   $('#sample-editor-preview').addEventListener('click', async () => {
     if (!currentEditorSample) return;
     const player = $('#sample-audition');
-    if (!player.paused) { player.pause(); return; }
+    if (audio.dataset.playbackSource === 'sample' && !audio.paused) { audio.pause(); return; }
     try {
-      await ensureSampleAudioGraph();
-      player.currentTime = Number($('#sample-trim-start').value) || 0;
-      await player.play();
+      audio.dataset.playbackSource = 'sample';
+      audio.dataset.sampleStart = String(Number($('#sample-trim-start').value) || 0);
+      audio.dataset.sampleEnd = String(Number($('#sample-trim-end').value) || sampleTrimDuration);
+      audio.dataset.samplePitch = String(Number($('#sample-pitch').value) || 0);
+      audio.dataset.sampleGain = String(Number($('#sample-gain').value) || 100);
+      audio.src = `/api/samples/${encodeURIComponent(currentEditorSample.id)}/audio`;
+      audio._loaded = false;
+      await audio.play();
     } catch (error) { toast(error.message || 'Could not preview this sample.'); }
   });
   $('#sample-audition').addEventListener('play', () => { $('#sample-editor-preview').textContent = 'Ⅱ Stop preview'; });
@@ -1169,6 +1308,7 @@
     const track = generationTracks[index];
     if (!track) return;
     audio.pause();
+    audio.dataset.playbackSource = 'song';
     audio.src = track.audioUrl;
     audio.dataset.libraryTrack = 'false';
     audio.dataset.downloadName = track.downloadName;
@@ -1485,6 +1625,7 @@
     if (sourceKey !== queueSourceKey || queueShuffleState !== shuffleEnabled) updateQueue(queue, filename);
     else queuePosition = playbackOrder.findIndex((index) => playbackQueue[index]?.filename === filename);
     currentFilename = filename;
+    audio.dataset.playbackSource = 'song';
     audio.src = `/api/audio/${encodeURIComponent(filename)}`;
     audio.dataset.libraryTrack = 'true';
     audio.dataset.downloadName = filename;
@@ -1594,8 +1735,18 @@
     if (audio.paused) audio.play().catch((error) => toast(error.message));
     else audio.pause();
   });
-  audio.addEventListener('play', () => { $('#play-button').textContent = 'Ⅱ'; $('#play-button').setAttribute('aria-label', 'Pause song'); renderLibrary(); });
-  audio.addEventListener('pause', () => { $('#play-button').textContent = '▶'; $('#play-button').setAttribute('aria-label', 'Play song'); renderLibrary(); });
+  audio.addEventListener('play', () => {
+    $('#play-button').textContent = 'Ⅱ';
+    $('#play-button').setAttribute('aria-label', 'Pause song');
+    if (audio.dataset.playbackSource === 'sample') $('#sample-editor-preview').textContent = 'Ⅱ Stop preview';
+    renderLibrary();
+  });
+  audio.addEventListener('pause', () => {
+    $('#play-button').textContent = '▶';
+    $('#play-button').setAttribute('aria-label', 'Play song');
+    if (audio.dataset.playbackSource === 'sample') $('#sample-editor-preview').textContent = '▶ Preview cut';
+    renderLibrary();
+  });
   audio.addEventListener('loadedmetadata', () => {
     if (Number.isFinite(audio.duration)) $('#total-time').textContent = `${Math.floor(audio.duration / 60)}:${String(Math.floor(audio.duration % 60)).padStart(2, '0')}`;
   });
@@ -1612,10 +1763,11 @@
   $('#volume-button').addEventListener('click', () => {
     if (audio.muted || audio.volume === 0) {
       if (audio.volume === 0) setPlaybackVolume(lastAudibleVolume || 0.8);
-      else { audio.muted = false; syncVolumeButton(); }
+      else { audio.muted = false; engineCall({ command: 'volume', value: audio.volume, muted: false }).catch(() => {}); syncVolumeButton(); }
     } else {
       lastAudibleVolume = audio.volume;
       audio.muted = true;
+      engineCall({ command: 'volume', value: audio.volume, muted: true }).catch(() => {});
       syncVolumeButton();
     }
   });
@@ -1683,6 +1835,9 @@
     if (setup) setup.hidden = false;
     if (flash) flash.hidden = !flashInstalled;
   }
+  setInterval(() => {
+    engineCall({ command: 'state' }).then((state) => audio.note(state)).catch(() => {});
+  }, 250);
   $('#cancel-generation').addEventListener('click', cancelGeneration);
   const originalSetVisible = setGenerationVisible;
   setGenerationVisible = (visible, title) => {

@@ -117,6 +117,7 @@
     }));
     $('#loudness-readout').textContent = `${payload.beforeLufs} → ${payload.afterLufs} LUFS · peak ${payload.afterTruePeakDbtp} dBTP`;
     $('#loudness-detail').textContent = apply ? `Saved ${payload.title}. Gain ${payload.gainDb} dB.` : `Preview only. Gain would be ${payload.gainDb} dB. The original file is unchanged.`;
+    if (!apply && payload.previewReady && window.SonoraPlayback) await window.SonoraPlayback.playPreview();
     if (apply) {
       await studio().refreshLibrary();
       fillSongSelects();
@@ -163,9 +164,9 @@
     const sample = event.target.closest('[data-stem-sample]');
     const filename = currentFile();
     if (play) {
-      const audio = $('#audio-player');
-      audio.src = `/api/songs/${encodeURIComponent(filename)}/stems/${encodeURIComponent(play.dataset.stemPlay)}`;
-      audio.play().catch((error) => toast(error.message));
+      const name = play.dataset.stemPlay;
+      const stems = stemState.map((stem) => ({ ...stem, solo: stem.name === name, mute: stem.name === name ? false : stem.mute }));
+      window.SonoraPlayback?.playStems(filename, stems);
     }
     if (mute || solo) {
       const name = (mute || solo).dataset.stemMute || (mute || solo).dataset.stemSolo;
@@ -174,6 +175,7 @@
       if (mute) item.mute = !item.mute;
       if (solo) item.solo = !item.solo;
       (mute || solo).classList.toggle('active', mute ? item.mute : item.solo);
+      window.SonoraPlayback?.updateStems(stemState);
     }
     if (sample) {
       try {
@@ -191,6 +193,7 @@
     if (!gain) return;
     const item = stemState.find((stem) => stem.name === gain.dataset.stemGain);
     if (item) item.gain = Number(gain.value);
+    window.SonoraPlayback?.updateStems(stemState);
   });
 
   $('#save-stem-mix')?.addEventListener('click', async () => {

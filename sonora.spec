@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_dynamic_libs, collect_submodules
 
 root = Path(SPECPATH)
 datas = [
@@ -34,12 +34,14 @@ hiddenimports = [
     "pythonnet",
     "imageio_ffmpeg.binaries",
 ]
+hiddenimports += ["sonora_playback", "miniaudio", "_miniaudio"]
 hiddenimports += collect_submodules("clr_loader")
+hiddenimports += collect_submodules("miniaudio")
 
 a = Analysis(
     [str(root / "start_sonora.py")],
     pathex=[str(root)],
-    binaries=[],
+    binaries=collect_dynamic_libs("miniaudio"),
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[str(root / "hooks")],
