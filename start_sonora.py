@@ -788,12 +788,7 @@ def main() -> int:
         status.close()
         return 1
     studio_url = f"http://127.0.0.1:{bridge_port}/"
-    bridge = None
-    for _ in range(20):
-        bridge = get_json(f"{studio_url}api/status")
-        if bridge is not None and int(bridge.get("bridgeVersion", 0) or 0) >= 16:
-            break
-        time.sleep(0.05)
+    bridge = get_json(f"{studio_url}api/status", timeout=20)
     if bridge is None or int(bridge.get("bridgeVersion", 0) or 0) < 16:
         append_bridge_log(f"The in-process bridge on {studio_url} did not answer /api/status.")
         show_message(

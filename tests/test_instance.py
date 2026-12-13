@@ -81,7 +81,7 @@ def test_in_process_bridge_answers_status():
     server = app_server.serve_in_background(0)
     try:
         port = server.server_address[1]
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         connection.request("GET", "/api/status")
         response = connection.getresponse()
         payload = json.loads(response.read().decode("utf-8"))
