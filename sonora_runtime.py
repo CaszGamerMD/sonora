@@ -27,6 +27,10 @@ from sonora_engines import EngineError, active_engine_id, request_json
 ACE_PACKAGE_URL = "https://files.acemusic.ai/acemusic/win/ACE-Step-1.5.7z"
 ACE_PACKAGE_HOST = "files.acemusic.ai"
 ACE_PACKAGE_MAX_BYTES = 12 * 1024 ** 3
+# Rough Hugging Face payload for the turbo DiT plus the 0.6B language model.
+# The startup window uses it as "about this much" while the real byte count keeps moving.
+ACE_WEIGHT_ESTIMATE_BYTES = 6 * 1024 ** 3
+FLASH_MODEL_ESTIMATE_BYTES = 13 * 1024 ** 3
 ACE_PORTS = range(8001, 8011)
 FLASH_PORTS = range(23765, 23785)
 LM_MODEL = "acestep-5Hz-lm-0.6B"
@@ -34,6 +38,119 @@ DIT_MODEL = "acestep-v15-turbo"
 JOBS: dict[str, dict] = {}
 _LOCK = threading.Lock()
 _PROCESSES: dict[str, subprocess.Popen] = {}
+
+
+class SetupCancelled(Exception):
+    """The startup window was closed. Partial downloads are left in place."""
+
+
+def format_bytes(amount: int) -> str:
+    amount = max(0, int(amount))
+    if amount >= 1024 ** 3:
+        return f"{amount / 1024 ** 3:.1f} GB"
+    if amount >= 1024 ** 2:
+        return f"{amount / 1024 ** 2:.0f} MB"
+    if amount >= 1024:
+        return f"{amount / 1024:.0f} KB"
+    return f"{amount} B"
+
+
+def format_duration(seconds: float) -> str:
+    remaining = max(0, int(seconds))
+    hours, rest = divmod(remaining, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours} h {minutes} min"
+    if minutes:
+        return f"{minutes} min {secs} s"
+    return f"{secs} s"
+
+
+def format_speed(speed: float) -> str:
+    if speed >= 1024 ** 2:
+        return f"{speed / 1024 ** 2:.1f} MB/s"
+    if speed >= 1024:
+        return f"{speed / 1024:.0f} KB/s"
+    if speed > 0:
+        return f"{speed:.0f} B/s"
+    return "starting"
+
+
+def describe_transfer(*, received: int, total: int, elapsed: float, speed: float) -> tuple[str, str]:
+    """Status line, and whether the bar can show a fraction of a known size."""
+    elapsed_text = f"Elapsed {format_duration(elapsed)}"
+    if total > 0:
+        remaining = max(0, total - received)
+        eta = f" · about {format_duration(remaining / speed)} left" if speed > 1 and remaining else ""
+        line = f"{format_bytes(received)} of {format_bytes(total)} · {format_speed(speed)}{eta} · {elapsed_text}"
+        return line, "determinate"
+    return elapsed_text, "indeterminate"
+
+
+def directory_size(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+        for name in filenames:
+            try:
+                total += (Path(dirpath) / name).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def weight_cache_bytes() -> int:
+    """Bytes already on disk for ACE-Step weights, including the Hugging Face cache."""
+    huggingface = Path.home() / ".cache" / "huggingface"
+    return directory_size(ACE_MODEL_DIR) + directory_size(huggingface)
+
+
+def _partial_path(destination: Path) -> Path:
+    return destination.with_name(destination.name + ".part")
+
+
+def _header(response, name: str) -> str:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return ""
+    value = headers.get(name) if hasattr(headers, "get") else None
+    return str(value or "")
+
+
+def _response_code(response) -> int:
+    if hasattr(response, "getcode"):
+        code = response.getcode()
+        if code:
+            return int(code)
+    return int(getattr(response, "status", 0) or 0)
+
+
+def _total_from_content_range(value: str) -> int:
+    if not value or "/" not in value:
+        return 0
+    total = value.rsplit("/", 1)[-1].strip()
+    return int(total) if total.isdigit() else 0
+
+
+def _download_total(response, code: int, offset: int) -> int:
+    if code == 206:
+        total = _total_from_content_range(_header(response, "Content-Range"))
+        if total:
+            return total
+    length = int(_header(response, "Content-Length") or "0")
+    if code == 206 and length:
+        return offset + length
+    return length if code == 200 else 0
+
+
+def _setup_log(message: str) -> None:
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with (LOG_DIR / "ace-step-setup.log").open("a", encoding="utf-8") as handle:
+            handle.write(message.rstrip() + "\n")
+    except OSError:
+        return
 
 
 def _pid_path() -> Path:
@@ -264,9 +381,15 @@ def engine_actions(*, flash_installed: bool | None = None, acestep_installed: bo
 def log_tail(name: str, limit: int = 40) -> str:
     path = LOG_DIR / name
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 24000))
+            data = handle.read()
     except OSError:
         return ""
+    text = data.decode("utf-8", "replace").replace("\r", "\n")
+    lines = [line for line in text.splitlines() if line.strip()]
     return "\n".join(lines[-limit:])
 
 
@@ -469,23 +592,58 @@ def start_flash() -> dict:
     return {"ok": True, "started": True, "pid": process.pid, "message": "Starting the ACE Music Flash you already installed. Sonora did not download it."}
 
 
-def download_official_package(destination: Path, progress) -> None:
+def download_official_package(destination: Path, progress, cancel=None) -> None:
+    """Download the official package to a .part file and rename it only when complete.
+
+    An existing .part file, or a final file left by an older interrupted download,
+    is resumed with HTTP Range. Extraction must use the renamed file, never the part.
+    """
     destination.parent.mkdir(parents=True, exist_ok=True)
-    request = urllib.request.Request(ACE_PACKAGE_URL, headers={"User-Agent": "Sonora-Studio"})
+    partial = _partial_path(destination)
+    if destination.is_file() and not partial.is_file():
+        os.replace(destination, partial)
+    offset = partial.stat().st_size if partial.is_file() else 0
+    headers = {"User-Agent": "Sonora-Studio"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+        _setup_log(f"Resuming the ACE-Step package from {format_bytes(offset)}.")
+    else:
+        _setup_log("Downloading the official ACE-Step package.")
+    request = urllib.request.Request(ACE_PACKAGE_URL, headers=headers)
     try:
         response = urllib.request.urlopen(request, timeout=60)
+    except urllib.error.HTTPError as error:
+        total = _total_from_content_range(_header(error, "Content-Range"))
+        if getattr(error, "code", 0) == 416 and offset and total and offset == total:
+            os.replace(partial, destination)
+            progress(offset, total)
+            _setup_log(f"ACE-Step package already complete ({format_bytes(total)}).")
+            return
+        raise EngineError(f"Couldn't download ACE-Step from {ACE_PACKAGE_HOST}: {error}", 502) from error
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise EngineError(f"Couldn't download ACE-Step from {ACE_PACKAGE_HOST}: {error}", 502) from error
     with response:
         final = urllib.parse.urlparse(response.geturl())
         if final.scheme != "https" or (final.hostname or "").lower() != ACE_PACKAGE_HOST:
             raise EngineError("The ACE-Step download left the official files.acemusic.ai address. Sonora stopped.", 502)
-        total = int(response.headers.get("Content-Length") or 0)
+        code = _response_code(response)
+        if offset and code == 200:
+            offset = 0
+            _setup_log("The download server restarted the ACE-Step package from the beginning.")
+        elif offset and code != 206:
+            raise EngineError(f"The ACE-Step download could not resume (HTTP {code}). Sonora kept the partial file.", 502)
+        total = _download_total(response, code, offset)
         if total > ACE_PACKAGE_MAX_BYTES:
             raise EngineError("The ACE-Step package was larger than expected. Sonora stopped.", 502)
-        received = 0
-        with destination.open("wb") as output:
+        mode = "ab" if offset and code == 206 else "wb"
+        received = offset if mode == "ab" else 0
+        noted = -1
+        stopped = False
+        with partial.open(mode) as output:
             while True:
+                if cancel is not None and cancel.is_set():
+                    stopped = True
+                    break
                 chunk = response.read(1024 * 256)
                 if not chunk:
                     break
@@ -493,10 +651,29 @@ def download_official_package(destination: Path, progress) -> None:
                 if received > ACE_PACKAGE_MAX_BYTES:
                     raise EngineError("The ACE-Step package grew past the expected size. Sonora stopped.", 502)
                 output.write(chunk)
-                progress(received, total or received)
+                if total and int(received * 20 / total) != noted:
+                    noted = int(received * 20 / total)
+                    _setup_log(f"ACE-Step package {format_bytes(received)} of {format_bytes(total)}.")
+                progress(received, total)
+        if total and received == total:
+            os.replace(partial, destination)
+            progress(received, total)
+            _setup_log(f"ACE-Step package download finished ({format_bytes(received)}).")
+            return
+        if stopped:
+            _setup_log(f"Download stopped at {format_bytes(received)}. It will resume next time.")
+            raise SetupCancelled()
+        if not total or received != total:
+            _setup_log(f"Download incomplete at {format_bytes(received)}. The partial file was kept.")
+            raise EngineError(
+                "The ACE-Step download stopped before the full package arrived. Sonora kept the partial file and will resume it next time.",
+                502,
+            )
 
 
 def extract_archive(archive: Path, destination: Path) -> None:
+    if archive.name.endswith(".part") or not archive.is_file():
+        raise EngineError("Sonora won't extract an unfinished ACE-Step download.", 500)
     destination.mkdir(parents=True, exist_ok=True)
     seven = shutil.which("7z") or shutil.which("7za")
     if seven:
@@ -521,7 +698,30 @@ def _normalize_extracted_root(destination: Path) -> Path:
     raise EngineError("The official package extracted, but Sonora couldn't find acestep/api_server.py in it.", 500)
 
 
-def setup_acestep(job: dict, *, root: Path | None = None) -> Path:
+def _wait_for(work, on_tick) -> None:
+    """Run work on this thread, or beside a tick callback so a window can repaint."""
+    if on_tick is None:
+        work()
+        return
+    errors: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            work()
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        on_tick()
+        time.sleep(0.15)
+    thread.join(timeout=1)
+    if errors:
+        raise errors[0]
+
+
+def setup_acestep(job: dict, *, root: Path | None = None, cancel=None, on_tick=None) -> Path:
     if root is not None:
         if not is_acestep_root(root):
             raise EngineError("That folder doesn't look like ACE-Step. It needs acestep/api_server.py.", 400)
@@ -530,23 +730,42 @@ def setup_acestep(job: dict, *, root: Path | None = None) -> Path:
         job["status"] = "succeeded"
         return root
     archive = USER_DATA_DIR / "downloads" / "ACE-Step-1.5.7z"
-    job["stage"] = "Downloading the official ACE-Step package…"
+    job["stage"] = "Downloading the ACE-Step package"
+    job["log"] = "ace-step-setup.log"
+    job["received"] = 0
+    job["total"] = 0
 
     def progress(received: int, total: int) -> None:
         job["received"] = received
         job["total"] = total
-        job["stage"] = f"Downloading ACE-Step… {received / 1024 ** 2:.0f} MB"
+        job["stage"] = "Downloading the ACE-Step package"
+        if on_tick is not None:
+            on_tick()
 
-    download_official_package(archive, progress)
-    job["stage"] = "Extracting ACE-Step…"
+    download_official_package(archive, progress, cancel=cancel)
+    if cancel is not None and cancel.is_set():
+        raise SetupCancelled()
+    job["stage"] = "Extracting the ACE-Step package"
+    job["received"] = 0
+    job["total"] = 0
+    _setup_log("Extracting the ACE-Step package.")
+    if on_tick is not None:
+        on_tick()
     staging = USER_DATA_DIR / "ACE-Step-1.5"
-    if staging.exists():
-        shutil.rmtree(staging)
-    extract_archive(archive, staging)
+
+    def unpack() -> None:
+        if staging.exists():
+            shutil.rmtree(staging)
+        extract_archive(archive, staging)
+
+    _wait_for(unpack, on_tick)
+    if cancel is not None and cancel.is_set():
+        raise SetupCancelled()
     installed = _normalize_extracted_root(staging)
     write_settings({"ace_root": str(installed)})
-    job["stage"] = "ACE-Step is installed. Model weights download when it starts."
+    job["stage"] = "ACE-Step package is installed"
     job["status"] = "succeeded"
+    _setup_log("ACE-Step package is installed. Model weights download when the engine starts.")
     return installed
 
 
