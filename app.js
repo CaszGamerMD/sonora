@@ -118,6 +118,24 @@
     $('#direction-count').textContent = `${styleNotes.value.length.toLocaleString()} / 4,000`;
   }
 
+  function wrapLyricsSelection(value, start, end) {
+    if (start === end) return null;
+    const selected = value.slice(start, end);
+    const startsAtLineBoundary = start === 0 || value[start - 1] === '\n';
+    const endsAtLineBoundary = end === value.length || value[end] === '\n' || value[end - 1] === '\n';
+    const wrapsWholeLines = startsAtLineBoundary && endsAtLineBoundary;
+    const wrapped = wrapsWholeLines
+      ? selected.split('\n').map((line) => {
+        const leading = line.match(/^\s*/)[0];
+        const trailing = line.match(/\s*$/)[0];
+        const text = line.slice(leading.length, line.length - trailing.length || undefined);
+        if (!text) return line;
+        return `${leading}(${text})${trailing}`;
+      }).join('\n')
+      : `(${selected})`;
+    return { value: `${value.slice(0, start)}${wrapped}${value.slice(end)}`, start, end: start + wrapped.length };
+  }
+
   function polishSignature() {
     return JSON.stringify({
       caption: buildPolishCaption(),
@@ -288,7 +306,7 @@
       $('#take-count').value = draft.takeCount === '1' || draft.takeCount === 1 ? '1' : '2';
       selectedSampleIds.clear();
       if (Array.isArray(draft.sampleIds)) draft.sampleIds.filter((id) => typeof id === 'string').forEach((id) => selectedSampleIds.add(id));
-      $('#sample-reference-enabled').checked = draft.sampleReferenceEnabled !== false;
+      $('#sample-reference-enabled').checked = false;
       $('#sample-blend-level').value = draft.sampleBlendLevel ?? 25;
       $('#sample-blend-role').value = draft.sampleBlendRole === 'instrument' ? 'instrument' : 'beat';
       $('#sample-blend-value').textContent = `${$('#sample-blend-level').value}%`;
@@ -483,7 +501,7 @@
       if (!response.ok) throw new Error(result.error || `Local studio returned HTTP ${response.status}.`);
       activeAnalysisTaskId = result.taskId;
       button.textContent = 'Analyzing on this computer…';
-      showAudioAnalysisState('ACE-Step is listening to the file locally…');
+      showAudioAnalysisState('Audio analysis is not supported by ACE Music Flash.');
       pollAudioAnalysis(result.taskId, Date.now());
     } catch (error) {
       failAudioAnalysis(error.message || 'Could not start local audio analysis.');
@@ -519,12 +537,13 @@
 
   function updateSampleBlendState() {
     const available = sampleLibrary.some((sample) => selectedSampleIds.has(sample.id));
-    $('#sample-reference-enabled').disabled = !available;
+    $('#sample-reference-enabled').checked = false;
+    $('#sample-reference-enabled').disabled = true;
     $('#sample-blend-enabled').disabled = !available;
     $('#sample-blend-options').hidden = !$('#sample-blend-enabled').checked || !available;
     $('#sample-beat-spacing-wrap').hidden = $('#sample-blend-mode').value !== 'repeat';
     const selectedCount = sampleLibrary.filter((sample) => selectedSampleIds.has(sample.id)).length;
-    $('#reference-meta').textContent = available ? `${selectedCount} sample${selectedCount === 1 ? '' : 's'} selected for generation.` : 'Select one or more samples below for generation. Use a sample as style guidance, blend its audio into the finished song, or both.';
+    $('#reference-meta').textContent = available ? `${selectedCount} local sample${selectedCount === 1 ? '' : 's'} selected. Blend into the finished song if desired; sample-as-reference is not supported.` : 'Import sounds to save and edit locally. ACE Music Flash cannot use a sample as a generation reference; optional blending is applied after generation.';
     $('#reference-meta').classList.toggle('has-file', available);
   }
 
@@ -869,7 +888,7 @@
     button.textContent = 'Polishing with the local model…';
     preview.hidden = false;
     preview.className = 'polish-preview';
-    preview.textContent = 'ACE-Step is refining the music description. Your lyrics will not be sent or changed.';
+    preview.textContent = 'Prompt polishing is not supported by ACE Music Flash. Your manually entered direction is sent directly.';
     try {
       const response = await fetch('/api/polish', {
         method: 'POST',
@@ -887,7 +906,7 @@
       if (!response.ok) throw new Error(result.error || `Local studio returned HTTP ${response.status}.`);
       if (polishSignature() !== signature) throw new Error('Your music controls changed while polishing. Please try again.');
       latestPolishedCaption = String(result.caption || '').trim();
-      if (!latestPolishedCaption) throw new Error('ACE-Step did not return a polished description.');
+      if (!latestPolishedCaption) throw new Error('ACE Music Flash did not return a polished description.');
       const label = document.createElement('b');
       label.textContent = 'Preview — lyrics remain untouched';
       const text = document.createElement('p');
@@ -986,6 +1005,24 @@
   tempo.addEventListener('input', invalidatePolish);
   $('#time-signature').addEventListener('change', invalidatePolish);
 
+  $('#wrap-lyrics').addEventListener('click', () => {
+    const result = wrapLyricsSelection(lyricsInput.value, lyricsInput.selectionStart, lyricsInput.selectionEnd);
+    if (!result) {
+      toast('Select some text or one or more full lines to wrap.');
+      lyricsInput.focus();
+      return;
+    }
+    if (result.value.length > lyricsInput.maxLength) {
+      toast('Wrapping this selection would exceed the 10,000-character lyrics limit.');
+      lyricsInput.focus();
+      return;
+    }
+    lyricsInput.value = result.value;
+    lyricsInput.setSelectionRange(result.start, result.end);
+    countLyrics();
+    debounceSave();
+    lyricsInput.focus();
+  });
   $('#clear-lyrics').addEventListener('click', () => {
     lyricsInput.value = '';
     countLyrics();
@@ -1092,7 +1129,7 @@
           setNotice('Restart the local studio.', 'Close the old launcher and run start-sonora.bat again to load the persistent sample library, sample editing, audio analysis, and expanded music controls.');
           return;
         }
-        setStatusNotice('Local desktop studio ready.', `${status.model || 'ACE-Step'} · ${status.lmModel || 'language model'} · Running only on this computer.`);
+        setStatusNotice('Local desktop studio ready.', `${status.model || 'ACE Music v1 Flash'} · ${status.lmModel || 'language model'} · Running only on this computer.`);
       } else {
         setStatusNotice('Start your local studio.', status.error || 'Double-click start-sonora.bat, then refresh this page.');
       }
@@ -1175,7 +1212,7 @@
   async function pollGeneration(taskId, startedAt) {
     if (activeTaskId !== taskId) return;
     if (Date.now() - startedAt > 30 * 60 * 1000) {
-      generationFailed('This generation took longer than expected. Check that the local ACE-Step server is still running, then try again.');
+      generationFailed('This generation took longer than expected. Check that the local ACE Music Flash server is still running, then try again.');
       return;
     }
     try {
@@ -1187,7 +1224,7 @@
         return;
       }
       if (result.status === 'failed') {
-        generationFailed(result.error || 'ACE-Step couldn’t finish this song. Try a shorter length or simpler style.');
+        generationFailed(result.error || 'ACE Music Flash couldn’t finish this song. Try a shorter length or simpler style.');
         return;
       }
       setGenerationProgress(result.progressText || result.stage || 'Composing music and vocals…', result.progress);
@@ -1231,8 +1268,8 @@
       stylePrompt: appliedPolishedCaption && appliedPolishedCaption === styleNotes.value.trim() ? appliedPolishedCaption : styleNotes.value.trim(),
       polishedCaption: Boolean(appliedPolishedCaption && appliedPolishedCaption === styleNotes.value.trim()),
       takeCount: Number($('#take-count').value) || 2,
-      sampleReferenceEnabled: $('#sample-reference-enabled').checked,
-      sampleIds: ($('#sample-reference-enabled').checked || $('#sample-blend-enabled').checked) ? [...selectedSampleIds] : [],
+      sampleReferenceEnabled: false,
+      sampleIds: $('#sample-blend-enabled').checked ? [...selectedSampleIds] : [],
       sampleBlend: {
         enabled: $('#sample-blend-enabled').checked,
         level: Number($('#sample-blend-level').value) || 0,
@@ -1288,7 +1325,7 @@
       generateButton.textContent = requestedTakes > 1 ? `Composing ${requestedTakes} takes on this computer…` : 'Composing on this computer…';
       pollGeneration(result.taskId, Date.now());
     } catch (error) {
-      generationFailed(error.message || 'Could not reach the local ACE-Step studio.');
+      generationFailed(error.message || 'Could not reach the local ACE Music Flash studio.');
     }
   }
 

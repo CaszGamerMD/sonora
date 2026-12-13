@@ -1,10 +1,12 @@
-"""Per-user Sonora Studio installer and official ACE-Step portable setup."""
+"""Per-user Sonora Studio installer with the verified ACE Music Flash CLI."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -13,45 +15,154 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+import webbrowser
+import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
 APP_NAME = "Sonora Studio"
-ACE_URL = "https://files.acemusic.ai/acemusic/win/ACE-Step-1.5.7z"
-ACE_ARCHIVE_NAME = "ACE-Step-1.5.7z"
+WEBVIEW2_BOOTSTRAPPER_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+FLASH_RELEASE_URL = "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download"
+FLASH_ARCHIVE_NAME = "acemusic-windows-amd64.zip"
+FLASH_LICENSE_URL = "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash"
 APP_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / APP_NAME
 APP_INSTALL_DEFAULT = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "Programs" / APP_NAME
-ACE_DEFAULT = Path.home() / "AI" / "ACE-Step-1.5"
-MODEL_DEFAULT = Path.home() / "AI" / "ace-step-models"
+FLASH_DEFAULT = APP_DATA / "ACE Music Flash"
+MODEL_DEFAULT = Path.home() / "AI" / "ACE-Music-Flash" / "models"
 OUTPUT_DEFAULT = Path.home() / "Music" / "Sonora"
-MIN_RUNTIME_SPACE = 10 * 1024**3
-MIN_MODEL_SPACE = 15 * 1024**3
-CHUNK_SIZE = 1024 * 1024
-REQUIRED_MODELS = (
-    "Qwen3-Embedding-0.6B",
-    "acestep-v15-turbo",
-    "acestep-5Hz-lm-0.6B",
-    "vae",
-)
 
 
-def existing_parent(path: Path) -> Path:
-    current = path
-    while not current.exists() and current != current.parent:
-        current = current.parent
-    return current
-
-
-def disk_free(path: Path) -> int:
-    return shutil.disk_usage(existing_parent(path)).free
-
-
-def same_volume(left: Path, right: Path) -> bool:
+def webview2_runtime_version() -> str | None:
+    """Return the registered Evergreen WebView2 Runtime version, if present."""
+    if os.name != "nt":
+        return None
     try:
-        return os.path.splitdrive(str(existing_parent(left).resolve()))[0].casefold() == os.path.splitdrive(str(existing_parent(right).resolve()))[0].casefold()
-    except OSError:
-        return False
+        import winreg
+    except ImportError:
+        return None
+    locations = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+    )
+    for hive, key in locations:
+        try:
+            with winreg.OpenKey(hive, key) as entry:
+                version, _ = winreg.QueryValueEx(entry, "pv")
+            if version and version != "0.0.0.0":
+                return str(version)
+        except OSError:
+            continue
+    return None
+
+
+def verify_microsoft_signature(path: Path) -> None:
+    """Require a valid Authenticode signature issued to Microsoft Corporation."""
+    command = (
+        "$signature = Get-AuthenticodeSignature -LiteralPath "
+        f"{powershell_literal(str(path))}; "
+        "if ($signature.Status -ne 'Valid') { Write-Error ('Invalid Authenticode signature: ' + $signature.Status); exit 2 }; "
+        "if ($signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation') { Write-Error ('Unexpected signer: ' + $signature.SignerCertificate.Subject); exit 3 }; "
+        "Write-Output $signature.SignerCertificate.Subject"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"Could not verify Microsoft's WebView2 installer signature: {error}") from error
+    if result.returncode != 0:
+        details = result.stderr.strip() or result.stdout.strip() or f"PowerShell exited with {result.returncode}"
+        raise RuntimeError(f"Microsoft's WebView2 installer signature could not be verified: {details}")
+    if "CN=Microsoft Corporation" not in result.stdout:
+        raise RuntimeError("The WebView2 installer is not signed by Microsoft Corporation.")
+
+
+def install_webview2_runtime(emit, cancelled: threading.Event) -> str:
+    """Install the Microsoft Evergreen Runtime only when it is not already present."""
+    runtime = webview2_runtime_version()
+    if runtime:
+        emit(("status", f"Microsoft WebView2 Runtime {runtime} is already installed."))
+        return runtime
+
+    emit(("status", "Downloading the official Microsoft WebView2 Runtime installer…"))
+    download_dir = APP_DATA / "downloads"
+    download_dir.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix="WebView2-", suffix=".exe", dir=download_dir)
+    bootstrapper = Path(temporary_name)
+    try:
+        request = urllib.request.Request(WEBVIEW2_BOOTSTRAPPER_URL, headers={"User-Agent": "Sonora-Studio-Setup/1.0"})
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                if urlsplit(response.geturl()).scheme.lower() != "https":
+                    raise RuntimeError("Microsoft's WebView2 download redirected to an insecure URL; setup stopped safely.")
+                length_header = response.headers.get("Content-Length", "")
+                try:
+                    expected_size = int(length_header) if length_header else 0
+                except ValueError:
+                    expected_size = 0
+                if expected_size > 25 * 1024**2:
+                    raise RuntimeError("Microsoft's WebView2 bootstrapper was unexpectedly large; setup stopped safely.")
+                received = 0
+                with os.fdopen(descriptor, "wb") as output:
+                    descriptor = -1
+                    while True:
+                        if cancelled.is_set():
+                            raise RuntimeError("WebView2 download cancelled.")
+                        chunk = response.read(128 * 1024)
+                        if not chunk:
+                            break
+                        received += len(chunk)
+                        if received > 25 * 1024**2:
+                            raise RuntimeError("Microsoft's WebView2 bootstrapper exceeded the expected size; setup stopped safely.")
+                        output.write(chunk)
+                    output.flush()
+                    os.fsync(output.fileno())
+        except urllib.error.URLError as error:
+            raise RuntimeError(f"Could not download the WebView2 Runtime installer from Microsoft: {error}") from error
+        if received < 128 * 1024 or (expected_size and received != expected_size):
+            raise RuntimeError("Microsoft's WebView2 installer download was incomplete. Check your internet connection and try again.")
+
+        verify_microsoft_signature(bootstrapper)
+        emit(("status", "Installing Microsoft WebView2 Runtime for this Windows account…"))
+        try:
+            result = subprocess.run(
+                [str(bootstrapper), "/silent", "/install"],
+                capture_output=True,
+                text=True,
+                timeout=10 * 60,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("The WebView2 Runtime installer took too long. Restart setup and try again.") from error
+        except OSError as error:
+            raise RuntimeError(f"Could not run Microsoft's WebView2 Runtime installer: {error}") from error
+
+        deadline = time.monotonic() + 30
+        runtime = webview2_runtime_version()
+        while not runtime and time.monotonic() < deadline:
+            time.sleep(1)
+            runtime = webview2_runtime_version()
+        if runtime:
+            emit(("status", f"Microsoft WebView2 Runtime {runtime} is ready."))
+            return runtime
+        details = result.stderr.strip() or result.stdout.strip()
+        if details:
+            details = f" Installer details: {details}"
+        raise RuntimeError(
+            f"Microsoft's WebView2 Runtime did not register successfully (installer exit {result.returncode}).{details} "
+            "Install it manually from https://developer.microsoft.com/microsoft-edge/webview2/ and retry setup."
+        )
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        bootstrapper.unlink(missing_ok=True)
 
 
 def paths_overlap(left: Path, right: Path) -> bool:
@@ -60,93 +171,115 @@ def paths_overlap(left: Path, right: Path) -> bool:
     return left_text == right_text or left_text.startswith(right_text + "/") or right_text.startswith(left_text + "/")
 
 
-def model_source(path: Path, name: str) -> Path | None:
-    configured = os.environ.get("SONORA_MODEL_SOURCE", "").strip()
-    candidates = ([Path(configured).expanduser()] if configured else []) + [
-        Path.home() / "AI" / "ACE-Step-1.5" / "checkpoints",
-        Path.home() / "AI" / "ace-step-models",
-    ]
-    for base in candidates:
-        folder = base / name
-        if folder.is_dir() and next(folder.iterdir(), None) is not None and folder.resolve() != path.resolve():
-            return folder
-    return None
-
-
-def model_space_needed(path: Path) -> int:
-    required = 0
-    for name in REQUIRED_MODELS:
-        destination = path / name
-        if destination.is_dir() and next(destination.iterdir(), None) is not None:
-            continue
-        source = model_source(path, name)
-        if source is None:
-            return MIN_MODEL_SPACE
-        try:
-            required += sum(item.stat().st_size for item in source.rglob("*") if item.is_file())
-        except OSError:
-            return MIN_MODEL_SPACE
-    return max(required, 2 * 1024**3) if required else 0
-
-
-def reuse_local_models(path: Path) -> tuple[str, ...]:
-    copied = []
-    for name in REQUIRED_MODELS:
-        destination = path / name
-        source = model_source(path, name)
-        if (destination.is_dir() and next(destination.iterdir(), None) is not None) or source is None or destination.exists():
-            continue
-        temporary = path / (name + ".sonora-copying")
-        shutil.rmtree(temporary, ignore_errors=True)
-        try:
-            shutil.copytree(source, temporary)
-            os.replace(temporary, destination)
-        finally:
-            shutil.rmtree(temporary, ignore_errors=True)
-        copied.append(name)
-    return tuple(copied)
-
-
-def locate_ace_root(extraction: Path) -> Path | None:
-    for relative in (
-        Path("acestep/api_server.py"),
-        Path("ACE-Step-1.5/acestep/api_server.py"),
-    ):
-        candidate = extraction / relative
-        if candidate.is_file():
-            return candidate.parent.parent
-    try:
-        for script in extraction.rglob("api_server.py"):
-            if script.parent.name.casefold() == "acestep":
-                return script.parent.parent
-    except OSError:
-        pass
-    return None
-
-
-def locate_python(root: Path) -> Path | None:
-    for relative in (
-        Path(".venv/Scripts/python.exe"),
-        Path("python_embedded/python.exe"),
-        Path("python_embeded/python.exe"),
-    ):
-        candidate = root / relative
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def save_settings(ace_root: Path, models_dir: Path, output_dir: Path) -> None:
+def save_settings(flash_install_dir: Path, models_dir: Path, output_dir: Path, *, license_accepted: bool) -> None:
     APP_DATA.mkdir(parents=True, exist_ok=True)
     path = APP_DATA / "config.json"
-    config = {
-        "ace_root": str(ace_root),
-        "models_dir": str(models_dir),
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            config = {}
+    except (OSError, ValueError):
+        config = {}
+    config.update({
+        "flash_install_dir": str(flash_install_dir),
+        "flash_exe": str(flash_install_dir / "acemusic.exe"),
+        "flash_models_dir": str(models_dir),
         "output_dir": str(output_dir),
-    }
+    })
+    if license_accepted:
+        config["flash_license_accepted"] = True
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     os.replace(temporary, path)
+
+
+def install_flash_cli(target_dir: Path, emit, cancelled: threading.Event) -> Path:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    executable = target_dir / "acemusic.exe"
+    if executable.is_file():
+        try:
+            result = subprocess.run([str(executable), "--version"], capture_output=True, text=True, timeout=15, check=False)
+            if result.returncode == 0:
+                emit(("status", "Using the existing ACE Music Flash CLI; it will not be overwritten."))
+                return executable
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    downloads = APP_DATA / "downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
+    archive = downloads / FLASH_ARCHIVE_NAME
+    checksum_url = f"{FLASH_RELEASE_URL}/{FLASH_ARCHIVE_NAME}.sha256"
+    archive_url = f"{FLASH_RELEASE_URL}/{FLASH_ARCHIVE_NAME}"
+    headers = {"User-Agent": "Sonora-Studio-Setup/1.0"}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(checksum_url, headers=headers), timeout=30) as response:
+            if urlsplit(response.geturl()).scheme.lower() != "https":
+                raise RuntimeError("The ACE Music checksum download was redirected to an insecure URL.")
+            checksum_text = response.read(4096).decode("ascii", "strict")
+        match = re.search(r"\b([0-9a-fA-F]{64})\b", checksum_text)
+        if not match:
+            raise RuntimeError("The official ACE Music release did not return a valid SHA-256 checksum.")
+        expected_hash = match.group(1).lower()
+        emit(("status", "Downloading ACE Music Flash's official Windows CLI…"))
+        with urllib.request.urlopen(urllib.request.Request(archive_url, headers=headers), timeout=45) as response:
+            if urlsplit(response.geturl()).scheme.lower() != "https":
+                raise RuntimeError("The ACE Music download was redirected to an insecure URL.")
+            try:
+                expected_size = int(response.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                expected_size = 0
+            if expected_size > 32 * 1024**2:
+                raise RuntimeError("The ACE Music CLI archive is unexpectedly large; setup stopped safely.")
+            received = 0
+            with archive.open("wb") as output:
+                while True:
+                    if cancelled.is_set():
+                        raise RuntimeError("ACE Music CLI download cancelled.")
+                    chunk = response.read(128 * 1024)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if received > 32 * 1024**2:
+                        raise RuntimeError("The ACE Music CLI archive exceeded the expected size; setup stopped safely.")
+                    output.write(chunk)
+                    emit(("flash-download", received, expected_size))
+                output.flush()
+                os.fsync(output.fileno())
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"Could not download the official ACE Music Flash CLI: {error}") from error
+    if archive.stat().st_size < 100_000 or (expected_size and archive.stat().st_size != expected_size):
+        raise RuntimeError("The ACE Music CLI download is incomplete. Rerun setup to download it again.")
+    actual_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if actual_hash != expected_hash:
+        archive.unlink(missing_ok=True)
+        raise RuntimeError("The ACE Music CLI archive failed its official SHA-256 integrity check.")
+    if cancelled.is_set():
+        raise RuntimeError("Setup was cancelled before installing the ACE Music CLI.")
+
+    temporary = target_dir / "acemusic.exe.new"
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            entries = [entry for entry in bundle.infolist() if entry.filename == "acemusic.exe" and not entry.is_dir()]
+            if len(entries) != 1 or entries[0].file_size > 32 * 1024**2:
+                raise RuntimeError("The official ACE Music archive did not contain the expected CLI executable.")
+            with bundle.open(entries[0]) as source, temporary.open("wb") as output:
+                shutil.copyfileobj(source, output)
+                output.flush()
+                os.fsync(output.fileno())
+        result = subprocess.run([str(temporary), "--version"], capture_output=True, text=True, timeout=15, check=False)
+        if result.returncode != 0 or "acemusic" not in (result.stdout + result.stderr).casefold():
+            raise RuntimeError("The extracted ACE Music CLI failed its version check.")
+        if executable.exists():
+            backup = target_dir / "acemusic.previous.exe"
+            if backup.exists():
+                backup = target_dir / f"acemusic.previous-{int(time.time())}.exe"
+            os.replace(executable, backup)
+        os.replace(temporary, executable)
+        emit(("status", f"Installed verified ACE Music Flash CLI: {executable}"))
+        return executable
+    finally:
+        temporary.unlink(missing_ok=True)
+        archive.unlink(missing_ok=True)
 
 
 def powershell_literal(value: str) -> str:
@@ -186,6 +319,51 @@ def create_shortcuts(app_path: Path, app_dir: Path, *, desktop: bool) -> None:
     )
 
 
+def verify_ffmpeg_bundle(root: Path) -> None:
+    binary_dir = root / "ffmpeg"
+    if not binary_dir.is_dir():
+        binary_dir = root / "binaries"
+    materials_dir = root / "licenses" / "ffmpeg-lgpl"
+    if not materials_dir.is_dir():
+        materials_dir = root
+    manifest = materials_dir / "binaries-SHA256SUMS.txt"
+    try:
+        expected = {}
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            digest, name = line.split(None, 1)
+            expected[name.strip()] = digest
+        required = ("ffmpeg.exe", "avcodec-62.dll", "avfilter-11.dll", "avformat-62.dll", "avutil-60.dll", "swresample-6.dll", "libmp3lame-0.dll")
+        for name in required:
+            path = binary_dir / name
+            if name not in expected or not path.is_file():
+                raise RuntimeError(f"The installer is missing the FFmpeg component {name}.")
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+            if actual != expected[name]:
+                raise RuntimeError(f"The bundled FFmpeg component {name} failed its integrity check.")
+        version = subprocess.run([str(binary_dir / "ffmpeg.exe"), "-version"], capture_output=True, text=True, timeout=15, check=False)
+        if version.returncode != 0 or "ffmpeg version 8.1.3" not in version.stdout.lower():
+            raise RuntimeError("The bundled FFmpeg runtime failed its version check.")
+        source_archives = {
+            "ffmpeg-8.1.3.tar.xz": "7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3",
+            "lame-4.1.tar.gz": "9e429838b6f7d222c1c8b13aba22adf51a3dbb5e85ef835a1a9dc3d17967bb11",
+        }
+        for name, digest in source_archives.items():
+            source = materials_dir / "source" / name
+            if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+                raise RuntimeError(f"The corresponding source archive {name} is missing or failed its integrity check.")
+        required_materials = (
+            "README.md", "build-windows.md", "patches/configure.patch",
+            "patches/library.mak.patch", "patches/makedef.patch",
+            "licenses/COPYING.LGPLv2.1", "licenses/COPYING.LGPLv3",
+            "licenses/LAME-COPYING", "licenses/LAME-LICENSE",
+        )
+        absent_materials = [name for name in required_materials if not (materials_dir / name).is_file()]
+        if absent_materials:
+            raise RuntimeError(f"The installer is missing source or license materials: {', '.join(absent_materials)}")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"The bundled local audio runtime is incomplete or corrupt: {error}") from error
+
+
 def write_uninstaller(app_dir: Path, app_path: Path, *, desktop: bool) -> None:
     start_folder = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / APP_NAME
     script = f"""$ErrorActionPreference = 'SilentlyContinue'
@@ -222,186 +400,42 @@ Set-ItemProperty -Path $key -Name NoRepair -Value 1 -Type DWord
     temporary.unlink(missing_ok=True)
 
 
-def download_archive(partial: Path, emit, cancelled: threading.Event) -> Path:
-    partial.parent.mkdir(parents=True, exist_ok=True)
-    remote_size = 0
-    try:
-        request = urllib.request.Request(ACE_URL, method="HEAD", headers={"User-Agent": "Sonora-Studio-Setup/1.0"})
-        with urllib.request.urlopen(request, timeout=25) as response:
-            head_url = urlsplit(response.geturl())
-            if head_url.scheme != "https" or head_url.hostname != "files.acemusic.ai":
-                raise RuntimeError("The ACE-Step download redirected to an unexpected host; refusing to continue.")
-            remote_size = int(response.headers.get("Content-Length", "0") or 0)
-    except urllib.error.URLError:
-        remote_size = 0
-    except ValueError:
-        remote_size = 0
-    if remote_size and partial.exists():
-        if partial.stat().st_size == remote_size:
-            return partial
-        if partial.stat().st_size > remote_size:
-            partial.unlink()
-    offset = partial.stat().st_size if partial.exists() else 0
-    headers = {"User-Agent": "Sonora-Studio-Setup/1.0"}
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
-    request = urllib.request.Request(ACE_URL, headers=headers)
-    try:
-        response = urllib.request.urlopen(request, timeout=45)
-    except urllib.error.URLError as error:
-        raise RuntimeError(f"Couldn't connect to the official ACE-Step download: {error}") from error
-    with response:
-        final_url = urlsplit(response.geturl())
-        if final_url.scheme != "https" or final_url.hostname != "files.acemusic.ai":
-            raise RuntimeError("The ACE-Step download redirected to an unexpected location; refusing to continue.")
-        status = getattr(response, "status", 200)
-        if offset and status != 206:
-            offset = 0
-        mode = "ab" if offset else "wb"
-        content_length = response.headers.get("Content-Length")
-        try:
-            response_length = int(content_length) if content_length else 0
-        except ValueError:
-            response_length = 0
-        total = offset + response_length if status == 206 else response_length
-        partial_size = offset
-        if offset and status == 206:
-            content_range = response.headers.get("Content-Range", "")
-            if not content_range.startswith(f"bytes {offset}-"):
-                raise RuntimeError("The server returned an invalid resume range; remove the partial download and retry.")
-        with partial.open(mode) as output:
-            last_emit = 0.0
-            while True:
-                if cancelled.is_set():
-                    raise RuntimeError("Download cancelled. Its partial file is retained so setup can resume next time.")
-                chunk = response.read(CHUNK_SIZE)
-                if not chunk:
-                    break
-                output.write(chunk)
-                partial_size += len(chunk)
-                now = time.monotonic()
-                if now - last_emit >= 0.25:
-                    emit(("download", partial_size, total))
-                    last_emit = now
-            output.flush()
-            os.fsync(output.fileno())
-    if partial_size < 1024**3:
-        raise RuntimeError("The downloaded ACE-Step archive is unexpectedly small. The incomplete file is retained so setup can retry.")
-    if remote_size and partial_size != remote_size:
-        raise RuntimeError(f"The ACE-Step download ended early ({partial_size:,} of {remote_size:,} bytes). Retry to resume it.")
-    if total and partial_size != total:
-        raise RuntimeError(f"The ACE-Step download ended early ({partial_size:,} of {total:,} bytes). Retry to resume it.")
-    return partial
-
-
-def extract_runtime(archive: Path, target: Path, emit) -> Path:
-    windows = Path(os.environ.get("WINDIR", r"C:\Windows"))
-    tar = windows / "System32" / "tar.exe"
-    if not tar.is_file():
-        raise RuntimeError("Windows' built-in tar.exe was not found. Install current Windows updates, or manually extract the ACE-Step 7z archive.")
-    if target.exists():
-        if not target.is_dir():
-            raise RuntimeError(f"The ACE-Step destination is a file, not a folder:\n{target}")
-        if any(target.iterdir()):
-            if locate_ace_root(target) and locate_python(locate_ace_root(target)):
-                return locate_ace_root(target)
-            raise RuntimeError(f"The ACE-Step destination is not empty and doesn't contain a recognized installation:\n{target}\nChoose an empty folder to avoid overwriting files.")
-        target.rmdir()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=target.name + ".sonora-extracting-", dir=target.parent))
-    emit(("extracting", "Extracting the ACE-Step runtime. This may take several minutes…"))
-    log_dir = APP_DATA / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / "setup.log"
-    with log_path.open("ab") as log:
-        log.write(f"\n--- Extract ACE-Step {datetime.now().astimezone().isoformat(timespec='seconds')} ---\n".encode("utf-8"))
-        try:
-            completed = subprocess.run(
-                [str(tar), "-xf", str(archive), "-C", str(stage)],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                timeout=3 * 60 * 60,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except subprocess.TimeoutExpired as error:
-            shutil.rmtree(stage, ignore_errors=True)
-            raise RuntimeError(f"ACE-Step extraction timed out. See {log_path}.") from error
-    if completed.returncode != 0:
-        shutil.rmtree(stage, ignore_errors=True)
-        raise RuntimeError(f"Windows could not extract the ACE-Step archive (exit {completed.returncode}). See {log_path}.")
-    source = locate_ace_root(stage)
-    if source is None or locate_python(source) is None:
-        shutil.rmtree(stage, ignore_errors=True)
-        raise RuntimeError(f"The archive extracted, but its ACE-Step API/Python runtime wasn't found. See {log_path}.")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if source == stage:
-        shutil.move(str(stage), str(target))
-        return target
-    shutil.move(str(source), str(target))
-    shutil.rmtree(stage, ignore_errors=True)
-    return target
-
-
-def install_worker(app_target: Path, ace_target: Path, model_target: Path, output_target: Path, do_download: bool, desktop: bool, events: queue.Queue, cancelled: threading.Event) -> None:
+def install_worker(app_target: Path, flash_target: Path, model_target: Path, output_target: Path, desktop: bool, license_accepted: bool, events: queue.Queue, cancelled: threading.Event) -> None:
     try:
         APP_DATA.mkdir(parents=True, exist_ok=True)
+        install_webview2_runtime(events.put, cancelled)
+        install_flash_cli(flash_target, events.put, cancelled)
         app_target.mkdir(parents=True, exist_ok=True)
         existing_app = app_target / "SonoraStudio.exe"
         if existing_app.exists() and (not existing_app.is_file() or not os.access(existing_app, os.W_OK)):
             raise RuntimeError(f"The existing Sonora application can't be replaced. Close Sonora Studio and check permissions:\n{existing_app}")
-        existing_root = locate_ace_root(ace_target)
-        if existing_root and locate_python(existing_root):
-            ace_root = existing_root
-            events.put(("status", "Using the existing ACE-Step runtime…"))
-        elif ace_target.exists() and any(ace_target.iterdir()):
-            raise RuntimeError(f"The ACE-Step destination is not empty and doesn't contain a recognized installation:\n{ace_target}\nChoose an empty folder so setup won't overwrite files.")
-        elif do_download:
-            model_reserve = model_space_needed(model_target)
-            runtime_reserve = MIN_RUNTIME_SPACE
-            download_reserve = 4 * 1024**3 if same_volume(APP_DATA / "downloads", ace_target) else 0
-            if disk_free(ace_target) < runtime_reserve + download_reserve + (model_reserve if same_volume(ace_target, model_target) else 0):
-                raise RuntimeError(f"There isn't enough free space for runtime extraction and the first model download.\\n\\nKeep at least {runtime_reserve / 1024**3:.0f} GB free for the runtime{f' and {model_reserve / 1024**3:.0f} GB for models on this drive' if model_reserve and same_volume(ace_target, model_target) else ''}.")
-            download_dir = APP_DATA / "downloads"
-            archive = download_archive(download_dir / (ACE_ARCHIVE_NAME + ".partial"), events.put, cancelled)
-            if cancelled.is_set():
-                raise RuntimeError("Setup was cancelled. The partial download is retained so it can resume next time.")
-            model_reserve = model_space_needed(model_target)
-            extra_download_space = archive.stat().st_size if same_volume(download_dir, ace_target) else 0
-            if disk_free(ace_target) < runtime_reserve + extra_download_space + (model_reserve if same_volume(ace_target, model_target) else 0):
-                raise RuntimeError("There isn't enough free space to unpack ACE-Step and keep room for models. Choose a drive with more free space.")
-            ace_root = extract_runtime(archive, ace_target, events.put)
-            archive.unlink(missing_ok=True)
-        else:
-            ace_root = ace_target
-        if not ace_root.is_dir() or not (ace_root / "acestep" / "api_server.py").is_file() or locate_python(ace_root) is None:
-            raise RuntimeError(f"ACE-Step isn't installed at:\n{ace_root}\nCheck the selected folder or enable its automatic setup.")
-        model_reserve = model_space_needed(model_target)
-        if model_reserve and disk_free(model_target) < model_reserve:
-            raise RuntimeError(f"There isn't enough free space for ACE-Step's first local model download. Keep at least {model_reserve / 1024**3:.1f} GB free on the model drive.")
-        if model_reserve and same_volume(model_target, ace_target):
-            same_drive_reserve = model_reserve + (4 * 1024**3 if do_download and same_volume(APP_DATA / "downloads", ace_target) else 0)
-            if disk_free(ace_target) < same_drive_reserve:
-                raise RuntimeError(f"There isn't enough free space to keep room for the first local model download. Free at least {same_drive_reserve / 1024**3:.1f} GB on the ACE-Step/model drive.")
-        events.put(("status", "Installing Sonora and creating shortcuts…"))
+        events.put(("status", "Installing Sonora and saving the per-user settings…"))
         if cancelled.is_set():
             raise RuntimeError("Setup was cancelled before installing Sonora.")
-        bundled_app = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "SonoraStudio.exe"
+        bundle_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+        bundled_app = bundle_root / "SonoraStudio.exe"
         if not bundled_app.is_file():
             raise RuntimeError("The installer package is missing its bundled Sonora application. Rebuild the setup file and try again.")
+        verify_ffmpeg_bundle(bundle_root)
         app_path = app_target / "SonoraStudio.exe"
         temporary_app = app_target / "SonoraStudio.exe.new"
         try:
             shutil.copy2(bundled_app, temporary_app)
             os.replace(temporary_app, app_path)
+            bundled_ffmpeg = bundle_root / "ffmpeg"
+            target_ffmpeg = app_target / "ffmpeg"
+            if target_ffmpeg.exists():
+                shutil.rmtree(target_ffmpeg)
+            shutil.copytree(bundled_ffmpeg, target_ffmpeg)
+            bundled_licenses = bundle_root / "licenses" / "ffmpeg-lgpl"
+            target_licenses = app_target / "licenses" / "ffmpeg-lgpl"
+            if target_licenses.exists():
+                shutil.rmtree(target_licenses)
+            shutil.copytree(bundled_licenses, target_licenses)
         finally:
             temporary_app.unlink(missing_ok=True)
-        model_target.mkdir(parents=True, exist_ok=True)
-        reused_models = reuse_local_models(model_target)
         output_target.mkdir(parents=True, exist_ok=True)
-        save_settings(ace_root, model_target, output_target)
-        if reused_models:
-            events.put(("status", "Reused existing local models: " + ", ".join(reused_models)))
+        save_settings(flash_target, model_target, output_target, license_accepted=license_accepted)
         write_uninstaller(app_target, app_path, desktop=desktop)
         create_shortcuts(app_path, app_target, desktop=desktop)
         events.put(("complete", str(app_path)))
@@ -419,8 +453,8 @@ class Installer:
         self.ttk = ttk
         self.root = tk.Tk()
         self.root.title("Install Sonora Studio")
-        self.root.geometry("680x500")
-        self.root.minsize(680, 500)
+        self.root.geometry("700x590")
+        self.root.minsize(700, 590)
         self.root.resizable(False, False)
         self.root.attributes("-topmost", True)
         try:
@@ -432,13 +466,19 @@ class Installer:
         self.installing = False
         self.can_cancel = True
         self.cancelled = threading.Event()
+        try:
+            existing_config = json.loads((APP_DATA / "config.json").read_text(encoding="utf-8"))
+            if not isinstance(existing_config, dict):
+                existing_config = {}
+        except (OSError, ValueError):
+            existing_config = {}
         self.app_var = tk.StringVar(value=str(APP_INSTALL_DEFAULT))
-        self.ace_var = tk.StringVar(value=str(ACE_DEFAULT))
-        self.models_var = tk.StringVar(value=str(MODEL_DEFAULT))
-        self.output_var = tk.StringVar(value=str(OUTPUT_DEFAULT))
-        self.download_var = tk.BooleanVar(value=True)
+        self.flash_var = tk.StringVar(value=existing_config.get("flash_install_dir", str(FLASH_DEFAULT)))
+        self.models_var = tk.StringVar(value=existing_config.get("flash_models_dir", str(MODEL_DEFAULT)))
+        self.output_var = tk.StringVar(value=existing_config.get("output_dir", str(OUTPUT_DEFAULT)))
+        self.license_var = tk.BooleanVar(value=False)
         self.desktop_var = tk.BooleanVar(value=True)
-        self.status_var = tk.StringVar(value="Ready to install. Model files download on the first launch of Sonora.")
+        self.status_var = tk.StringVar(value="Ready to install. First launch downloads about 13 GB of model files, plus the inference environment and cache.")
         self._build()
         self.root.after(150, self._poll)
         self.root.protocol("WM_DELETE_WINDOW", self._close)
@@ -450,27 +490,37 @@ class Installer:
         ttk.Label(body, text="Sonora Studio", font=("Segoe UI", 19, "bold")).pack(anchor="w")
         ttk.Label(
             body,
-            text="Installs the local music studio for your Windows account. ACE-Step is downloaded only from its official project host; generation and audio stay on this PC.",
-            wraplength=615,
+            text="Installs Sonora Studio and the official ACE Music Flash command-line runtime. Music generation and audio processing stay on this PC. First launch downloads about 13 GB of model files, plus the local inference environment and cache.",
+            wraplength=640,
             justify="left",
         ).pack(anchor="w", pady=(5, 12))
         self._path_row(body, "App folder", self.app_var)
-        self._path_row(body, "ACE-Step folder", self.ace_var)
-        self._path_row(body, "Model folder", self.models_var)
+        self._path_row(body, "Flash runtime", self.flash_var)
+        self._path_row(body, "Flash models", self.models_var)
         self._path_row(body, "Songs and samples", self.output_var)
-        ttk.Checkbutton(
+        consent = ttk.Checkbutton(
             body,
-            text="Download ACE-Step portable runtime now (about 2.4 GB; model files download on first launch)",
-            variable=self.download_var,
-        ).pack(anchor="w", pady=(7, 2))
-        ttk.Checkbutton(body, text="Create a desktop shortcut", variable=self.desktop_var).pack(anchor="w", pady=(0, 8))
-        self.status_label = ttk.Label(body, textvariable=self.status_var, wraplength=615, justify="left")
+            text="I accept the ACE Music v1 Flash Community License Agreement for local use.",
+            variable=self.license_var,
+        )
+        consent.pack(anchor="w", pady=(9, 2))
+        terms_link = tk.Label(body, text="Read the model agreement", fg="#2563eb", cursor="hand2", font=("Segoe UI", 9, "underline"))
+        terms_link.pack(anchor="w", padx=(24, 0))
+        terms_link.bind("<Button-1>", lambda _event: webbrowser.open(FLASH_LICENSE_URL))
+        ttk.Label(
+            body,
+            text="This license does not grant rights to distribute the model weights or offer the generation app to others.",
+            wraplength=640,
+            justify="left",
+        ).pack(anchor="w", padx=(24, 0), pady=(2, 4))
+        ttk.Checkbutton(body, text="Create a desktop shortcut", variable=self.desktop_var).pack(anchor="w", pady=(2, 5))
+        self.status_label = ttk.Label(body, textvariable=self.status_var, wraplength=640, justify="left")
         self.status_label.pack(anchor="w", pady=(2, 6))
         self.progress = ttk.Progressbar(body, mode="determinate", maximum=100)
         self.progress.pack(fill="x", pady=(0, 8))
         self.install_button = ttk.Button(body, text="Install Sonora Studio", command=self._start_install)
         self.install_button.pack(anchor="e", pady=(3, 0))
-        ttk.Label(body, text="ACE-Step is MIT-licensed. Models download locally on first launch. GPU/driver support varies by PC.", font=("Segoe UI", 8), wraplength=615).pack(anchor="w", side="bottom", pady=(5, 0))
+        ttk.Label(body, text="GPU/driver support varies by PC. FFmpeg and its corresponding source/license materials are included with the installation.", font=("Segoe UI", 8), wraplength=640).pack(anchor="w", side="bottom", pady=(5, 0))
 
     def _path_row(self, parent, label: str, variable):
         tk, ttk = self.tk, self.ttk
@@ -488,44 +538,30 @@ class Installer:
     def _start_install(self):
         if self.installing:
             return
+        if not self.license_var.get():
+            from tkinter import messagebox
+            messagebox.showerror("Model license acknowledgement required", "Read the ACE Music v1 Flash Community License Agreement and check the local-use acceptance box before installing.", parent=self.root)
+            return
         app_target = Path(self.app_var.get()).expanduser()
-        ace_target = Path(self.ace_var.get()).expanduser()
+        flash_target = Path(self.flash_var.get()).expanduser()
         model_target = Path(self.models_var.get()).expanduser()
         output_target = Path(self.output_var.get()).expanduser()
-        if any(not variable.get().strip() for variable in (self.app_var, self.ace_var, self.models_var, self.output_var)):
+        variables = (self.app_var, self.flash_var, self.models_var, self.output_var)
+        paths = (app_target, flash_target, model_target, output_target)
+        if any(not variable.get().strip() for variable in variables):
             from tkinter import messagebox
             messagebox.showerror("Sonora setup", "Choose a folder for each install and data location.", parent=self.root)
             return
-        if any(not path.is_absolute() for path in (app_target, ace_target, model_target, output_target)):
+        if any(not path.is_absolute() for path in paths):
             from tkinter import messagebox
             messagebox.showerror("Sonora setup", "All install and data folders must be absolute paths.", parent=self.root)
             return
-        locations = (("App", app_target), ("ACE-Step", ace_target), ("Models", model_target), ("Songs and samples", output_target))
+        locations = (("App", app_target), ("Flash runtime", flash_target), ("Models", model_target), ("Songs and samples", output_target))
         overlap = next(((left_name, right_name) for index, (left_name, left) in enumerate(locations) for right_name, right in locations[index + 1:] if paths_overlap(left, right)), None)
         if overlap:
             from tkinter import messagebox
             messagebox.showerror("Folders must be separate", f"Choose separate, non-nested folders for {overlap[0]} and {overlap[1]}.", parent=self.root)
             return
-        ace_exists = locate_ace_root(ace_target)
-        ace_ready = bool(ace_exists and locate_python(ace_exists))
-        model_reserve = model_space_needed(model_target)
-        if model_reserve and disk_free(model_target) < model_reserve:
-            from tkinter import messagebox
-            messagebox.showerror("Not enough model space", f"Allow at least {model_reserve / 1024**3:.1f} GB free for ACE-Step's local model download, or choose a folder where the required models are already installed.", parent=self.root)
-            return
-        if self.download_var.get() and not ace_ready:
-            download_dir = APP_DATA / "downloads"
-            if disk_free(download_dir) < 4 * 1024**3:
-                from tkinter import messagebox
-                messagebox.showerror("Not enough download space", "The download drive needs at least 4 GB free for the ACE-Step portable archive.", parent=self.root)
-                return
-            model_reserve = model_space_needed(model_target)
-            download_reserve = 4 * 1024**3 if same_volume(APP_DATA / "downloads", ace_target) else 0
-            required_runtime = MIN_RUNTIME_SPACE + download_reserve + (model_reserve if same_volume(ace_target, model_target) else 0)
-            if disk_free(ace_target) < required_runtime:
-                from tkinter import messagebox
-                messagebox.showerror("Not enough installation space", f"The runtime drive needs at least {required_runtime / 1024**3:.0f} GB free for extraction{f' and models on this same drive' if model_reserve and same_volume(ace_target, model_target) else ''}.", parent=self.root)
-                return
         self.cancelled.clear()
         self.can_cancel = True
         self.installing = True
@@ -533,7 +569,7 @@ class Installer:
         self.status_var.set("Starting the per-user installation…")
         threading.Thread(
             target=install_worker,
-            args=(app_target, ace_target, model_target, output_target, self.download_var.get(), self.desktop_var.get(), self.events, self.cancelled),
+            args=(app_target, flash_target, model_target, output_target, self.desktop_var.get(), True, self.events, self.cancelled),
             daemon=True,
         ).start()
 
@@ -542,22 +578,16 @@ class Installer:
             while True:
                 event = self.events.get_nowait()
                 kind = event[0]
-                if kind == "download":
+                if kind == "flash-download":
                     self.can_cancel = True
                     done, total = event[1], event[2]
                     if total:
                         self.progress.configure(mode="determinate", value=min(100, done * 100 / total))
-                        self.status_var.set(f"Downloading ACE-Step: {done / 1024**3:.2f} / {total / 1024**3:.2f} GB")
+                        self.status_var.set(f"Downloading ACE Music Flash CLI: {done / 1024**2:.1f} / {total / 1024**2:.1f} MB")
                     else:
                         self.progress.configure(mode="indeterminate")
                         self.progress.start(12)
-                        self.status_var.set(f"Downloading ACE-Step: {done / 1024**3:.2f} GB received")
-                elif kind == "extracting":
-                    self.can_cancel = False
-                    self.progress.stop()
-                    self.progress.configure(mode="indeterminate")
-                    self.progress.start(12)
-                    self.status_var.set(event[1])
+                        self.status_var.set(f"Downloading ACE Music Flash CLI: {done / 1024**2:.1f} MB received")
                 elif kind == "status":
                     self.can_cancel = False
                     self.progress.stop()
@@ -575,9 +605,9 @@ class Installer:
                 elif kind == "complete":
                     self.progress.stop()
                     self.progress.configure(mode="determinate", value=100)
-                    self.status_var.set("Installation complete. First launch uses local models; missing models may need downloading.")
+                    self.status_var.set("Installation complete. First launch downloads ACE Music's local inference environment and model weights if needed.")
                     from tkinter import messagebox
-                    messagebox.showinfo("Sonora Studio installed", f"Sonora Studio is installed.\n\n{event[1]}\n\nStart it from your desktop or Start menu. The first launch needs internet only if required local models still need downloading.", parent=self.root)
+                    messagebox.showinfo("Sonora Studio installed", f"Sonora Studio is installed.\n\n{event[1]}\n\nThe Microsoft WebView2 Runtime has been checked or installed. Start Sonora from your desktop or Start menu. First launch needs internet, about 13 GB free for model files, and additional space for the inference environment and download cache. Your existing ACE-Step folders were not modified.\n\nThis installer does not grant rights to distribute ACE Music weights or offer Sonora with generation to others.\n\nIf the app fails to open, check %LOCALAPPDATA%\\Sonora Studio\\logs\\launcher.log.", parent=self.root)
                     self.root.destroy()
                     return
         except queue.Empty:
@@ -601,8 +631,42 @@ class Installer:
 
 def main() -> int:
     if "--self-test" in sys.argv:
-        bundled_app = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "SonoraStudio.exe"
-        return 0 if bundled_app.is_file() else 1
+        bundle_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+        bundled_app = bundle_root / "SonoraStudio.exe"
+        if not bundled_app.is_file():
+            return 1
+        try:
+            verify_ffmpeg_bundle(bundle_root)
+        except Exception as error:
+            print(f"Setup bundle self-test failed: {error}")
+            return 2
+        if not (bundle_root / "licenses" / "ffmpeg-lgpl" / "source" / "ffmpeg-8.1.3.tar.xz").is_file():
+            print("Setup bundle self-test failed: the LGPL source material was not bundled.")
+            return 2
+        try:
+            runtime = webview2_runtime_version()
+        except Exception as error:
+            print(f"Setup bundle self-test failed: WebView2 Runtime detection errored: {error}")
+            return 2
+        if runtime:
+            print(f"WebView2 Runtime detection passed: {runtime} is installed.")
+        else:
+            print("WebView2 Runtime detection passed: not installed; setup will install it.")
+        if "--test-webview2-signature" in sys.argv:
+            try:
+                signature_arg = sys.argv.index("--test-webview2-signature") + 1
+                bootstrapper = Path(sys.argv[signature_arg])
+            except (ValueError, IndexError):
+                print("Setup bundle self-test failed: provide a downloaded Microsoft WebView2 bootstrapper path.")
+                return 2
+            try:
+                verify_microsoft_signature(bootstrapper)
+            except Exception as error:
+                print(f"WebView2 signature self-test failed: {error}")
+                return 2
+            print("Microsoft WebView2 bootstrapper signature test passed.")
+        print("Setup bundle self-test passed.")
+        return 0
     if os.name != "nt":
         print("Sonora Studio setup is for Windows.")
         return 1

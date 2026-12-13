@@ -1,22 +1,25 @@
-"""Launch Sonora Studio in a native WebView2 window with local ACE-Step."""
+"""Launch Sonora Studio in a native WebView2 window with ACE Music v1 Flash."""
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from sonora_config import ACE_DIR as ACE_ROOT, APP_DIR as ROOT, LOG_DIR, MODEL_DIR, find_ace_python
+from sonora_config import APP_DIR as ROOT, FLASH_EXE, FLASH_INSTALL_DIR, LOG_DIR, MODEL_DIR, OUTPUT_DIR, USER_DATA_DIR
 
-API_URL = "http://127.0.0.1:8001"
-STUDIO_URL = "http://127.0.0.1:5174/"
-BRIDGE_PORT = 5174
+FLASH_PORTS = range(23765, 23785)
+BRIDGE_PORTS = range(5174, 5200)
+FLASH_WORK_DIR = USER_DATA_DIR / "flash-sessions"
+FLASH_LICENSE_URL = "https://huggingface.co/ACE-Music/ACE-Music-V1-Flash"
 
 
 class TeeStream:
@@ -54,6 +57,42 @@ def configure_launch_log() -> None:
     sys.stderr = TeeStream(sys.stderr, log)
 
 
+def report_uncaught_exception(exc_type, exc_value, exc_traceback) -> None:
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_traceback)
+        return
+    traceback.print_exception(exc_type, exc_value, exc_traceback, file=sys.stderr)
+    show_message(
+        "Sonora startup failed",
+        f"{exc_type.__name__}: {exc_value}\n\nDetails were written to:\n{LOG_DIR / 'launcher.log'}",
+        error=True,
+    )
+
+
+def webview2_runtime_version() -> str | None:
+    """Return the registered Evergreen WebView2 Runtime version, if present."""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    locations = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+    )
+    for hive, key in locations:
+        try:
+            with winreg.OpenKey(hive, key) as entry:
+                version, _ = winreg.QueryValueEx(entry, "pv")
+            if version and version != "0.0.0.0":
+                return str(version)
+        except OSError:
+            continue
+    return None
+
+
 def start_logged_process(name: str, command: list[str], *, cwd: Path, env: dict[str, str]):
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     with (LOG_DIR / name).open("ab", buffering=0) as log:
@@ -89,7 +128,7 @@ def show_message(title: str, message: str, *, error: bool = False) -> None:
 
 
 class StartupStatus:
-    """Small native status window while ACE-Step initializes or downloads models."""
+    """Small native status window while ACE Music Flash prepares or loads."""
 
     def __init__(self):
         import tkinter as tk
@@ -111,7 +150,7 @@ class StartupStatus:
         self.label.pack(padx=24, pady=(24, 12), anchor="w")
         self.detail = tk.Label(
             self.root,
-            text="The first launch may download several gigabytes of models.\nKeep this window open and stay connected to the internet.",
+            text="First-time setup may download the inference environment and about 13 GB of model files.\nKeep this window open and stay connected to the internet.",
             font=("Segoe UI", 9),
             wraplength=420,
             justify="left",
@@ -156,75 +195,175 @@ def port_is_open(port: int) -> bool:
         return connection.connect_ex(("127.0.0.1", port)) == 0
 
 
-def stop_stale_bridge() -> bool:
-    """Stop an outdated bridge only when its command line matches this project."""
-    if os.name != "nt":
-        return False
+def flash_service_url() -> str | None:
+    for port in FLASH_PORTS:
+        if not port_is_open(port):
+            continue
+        identity = get_json(f"http://127.0.0.1:{port}/api/identity", timeout=0.5)
+        if identity and identity.get("service") == "acemusic":
+            return f"http://127.0.0.1:{port}"
+    return None
+
+
+def select_bridge_port() -> tuple[int, dict | None]:
+    for port in BRIDGE_PORTS:
+        if not port_is_open(port):
+            return port, None
+        status = get_json(f"http://127.0.0.1:{port}/api/status", timeout=0.5)
+        if status and status.get("engine") == "ACE Music v1 Flash" and int(status.get("bridgeVersion", 0) or 0) >= 15:
+            return port, status
+    raise RuntimeError("No free local Sonora port is available in 5174–5199. Existing services were left untouched.")
+
+
+def save_license_acceptance() -> None:
+    settings_path = USER_DATA_DIR / "config.json"
     try:
-        listener = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             "$listener = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 5174 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($listener) { $listener.OwningProcess }"],
-            capture_output=True, text=True, timeout=10, check=False,
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        if not isinstance(settings, dict):
+            settings = {}
+    except (OSError, ValueError):
+        settings = {}
+    settings["flash_license_accepted"] = True
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = settings_path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, settings_path)
+
+
+def ensure_flash_license() -> bool:
+    settings_path = USER_DATA_DIR / "config.json"
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        settings = {}
+    if isinstance(settings, dict) and settings.get("flash_license_accepted") is True:
+        return True
+    import tkinter as tk
+    from tkinter import messagebox
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        accepted = messagebox.askyesno(
+            "ACE Music v1 Flash model terms",
+            "Sonora uses ACE Music v1 Flash model weights, which have a separate Community License Agreement and Acceptable Use Policy.\n\n"
+            "Read the agreement before proceeding:\n" + FLASH_LICENSE_URL + "\n\n"
+            "By choosing Yes, you confirm that you have read and agree to the model terms for your local use. "
+            "This does not grant permission to distribute Sonora with the model or offer the generation app to others; a separate written license is required for that.",
+            parent=root,
         )
-        pid_text = listener.stdout.strip()
-        if not pid_text.isdigit():
-            return not port_is_open(BRIDGE_PORT)
-        pid = int(pid_text)
-        process = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-             f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; if ($p) {{ $p.CommandLine }}"],
-            capture_output=True, text=True, timeout=10, check=False,
+        if accepted:
+            save_license_acceptance()
+        return accepted
+    finally:
+        root.destroy()
+
+
+def run_flash_command(command: list[str], *, name: str, label: str, status_window: StartupStatus, env: dict[str, str], timeout: float = 3 * 60 * 60) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = LOG_DIR / name
+    with log_path.open("ab", buffering=0) as log:
+        log.write(f"\r\n--- {label} {datetime.now().astimezone().isoformat(timespec='seconds')} ---\r\n".encode("utf-8"))
+        process = subprocess.Popen(
+            command, cwd=FLASH_INSTALL_DIR, env=env, stdout=log, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        command_line = process.stdout.strip().replace("/", "\\").casefold()
-        expected_process = (
-            Path(sys.executable).resolve()
-            if getattr(sys, "frozen", False)
-            else ROOT / "app_server.py"
-        )
-        expected_process = os.path.normcase(os.path.normpath(str(expected_process))).casefold()
-        if expected_process not in command_line:
-            print(f"Port {BRIDGE_PORT} is occupied by another service; leaving it untouched.")
-            return False
-        print(f"Stopping outdated Sonora bridge (PID {pid}) so the current version can start…")
-        stopped = subprocess.run(
-            ["taskkill.exe", "/PID", str(pid), "/T", "/F"],
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-        if stopped.returncode != 0:
-            print(f"Could not stop the outdated Sonora bridge: {stopped.stderr.strip() or stopped.stdout.strip()}")
-            return False
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            if not port_is_open(BRIDGE_PORT):
-                return True
-            time.sleep(0.2)
-        print(f"The old Sonora bridge did not release port {BRIDGE_PORT} in time.")
-        return False
-    except (OSError, subprocess.TimeoutExpired) as error:
-        print(f"Could not check the outdated Sonora bridge: {error}")
+        deadline = time.monotonic() + timeout
+        try:
+            while process.poll() is None and time.monotonic() < deadline:
+                if not status_window.update():
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                    raise RuntimeError(f"{label} was cancelled. Any completed downloads remain available for resuming.")
+                time.sleep(0.2)
+            if process.poll() is None:
+                process.terminate()
+                raise RuntimeError(f"{label} timed out. See {log_path}.")
+            if process.returncode != 0:
+                try:
+                    details = log_path.read_text(encoding="utf-8", errors="replace")[-2500:].strip()
+                except OSError:
+                    details = ""
+                raise RuntimeError(f"{label} failed (exit {process.returncode}). See {log_path}.\n{details[-1200:]}")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+
+
+def has_model_files(folder: Path) -> bool:
+    try:
+        return folder.is_dir() and any(path.is_file() and path.stat().st_size > 1024 * 1024 for path in folder.rglob("*"))
+    except OSError:
         return False
 
 
-def setup_ace_environment() -> dict[str, str]:
+def flash_models_ready() -> bool:
+    if not all(has_model_files(MODEL_DIR / name) for name in ("dit", "decoder")):
+        return False
+    language_models = ("lm-int4", "lm-int8", "lm", "lm-fp8", "lm-mxfp8")
+    return any(has_model_files(MODEL_DIR / name) for name in language_models)
+
+
+def available_space(path: Path) -> int:
+    current = path
+    while not current.exists() and current != current.parent:
+        current = current.parent
+    return shutil.disk_usage(current).free
+
+
+def ensure_flash_service(status_window: StartupStatus) -> str:
+    if not ensure_flash_license():
+        raise RuntimeError("The ACE Music v1 Flash model terms were not accepted. Sonora did not start the model service.")
+    host = flash_service_url()
+    if host:
+        print(f"Using the existing local ACE Music service at {host}; no other service was stopped or restarted.")
+        return host
+    if not FLASH_EXE.is_file():
+        raise RuntimeError(f"ACE Music Flash's official CLI is not installed at:\n{FLASH_EXE}\nRun the Sonora installer, or install the official Windows CLI from https://github.com/ACE-Music/ACE-Music-V1-Flash/releases.")
+    if available_space(MODEL_DIR) < 15 * 1024**3:
+        raise RuntimeError(f"The Flash model drive needs at least 15 GB of free space before the first model download:\n{MODEL_DIR}")
     env = os.environ.copy()
-    env.update({
-        "ACESTEP_CHECKPOINTS_DIR": str(MODEL_DIR),
-        "ACESTEP_NO_INIT": "false",
-        "ACESTEP_INIT_LLM": "true",
-        "ACESTEP_LM_MODEL_PATH": "acestep-5Hz-lm-0.6B",
-        "ACESTEP_LM_BACKEND": "pt",
-        "ACESTEP_OFFLOAD_TO_CPU": "true",
-        "ACESTEP_API_HOST": "127.0.0.1",
-        "ACESTEP_API_PORT": "8001",
-        "ACESTEP_API_URL": API_URL,
-        "SONORA_PORT": str(BRIDGE_PORT),
-    })
+    env.pop("ACEMUSIC_HOST", None)
+    runtime_dir = Path(env.setdefault("ACEMUSIC_RUNTIME_DIR", str(USER_DATA_DIR / "ACE Music Flash Runtime"))).expanduser()
+    cache_dir = Path(env.setdefault("UV_CACHE_DIR", str(USER_DATA_DIR / "ace-music-cache"))).expanduser()
+    if available_space(runtime_dir) < 10 * 1024**3 or available_space(cache_dir) < 10 * 1024**3:
+        raise RuntimeError(
+            "The ACE Music inference-environment and download-cache locations each need at least 10 GB free "
+            f"before first-run setup:\nRuntime: {runtime_dir}\nCache: {cache_dir}"
+        )
+    FLASH_WORK_DIR.mkdir(parents=True, exist_ok=True)
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    run_flash_command([str(FLASH_EXE), "setup"], name="flash-setup.log", label="Preparing the ACE Music inference environment…", status_window=status_window, env=env)
+    if not flash_models_ready():
+        run_flash_command([str(FLASH_EXE), "download", "--models", str(MODEL_DIR)], name="flash-download.log", label="Downloading ACE Music Flash models…", status_window=status_window, env=env)
+    run_flash_command(
+        [str(FLASH_EXE), "service", "start", "--models", str(MODEL_DIR), "--out", str(FLASH_WORK_DIR), "--staged"],
+        name="flash-service.log", label="Loading ACE Music v1 Flash…", status_window=status_window,
+        env=env, timeout=60 * 60,
+    )
+    host = flash_service_url()
+    if not host:
+        raise RuntimeError(f"ACE Music Flash didn't become available. Review {LOG_DIR / 'flash-service.log'}.")
+    return host
+
+
+def setup_flash_environment(host: str, bridge_port: int) -> dict[str, str]:
+    env = os.environ.copy()
+    env["ACEMUSIC_HOST"] = host
+    env["SONORA_PORT"] = str(bridge_port)
+    env.setdefault("ACEMUSIC_RUNTIME_DIR", str(USER_DATA_DIR / "ACE Music Flash Runtime"))
+    env.setdefault("UV_CACHE_DIR", str(USER_DATA_DIR / "ace-music-cache"))
     return env
 
 
 class SonoraBridge:
-    def __init__(self):
-        self.window = None
+    def __init__(self, port: int):
+        self.port = port
+        self._window = None
 
     def save_mp3(self, filename: str) -> dict:
         import tkinter as tk
@@ -233,7 +372,7 @@ class SonoraBridge:
         filename = str(filename)
         if Path(filename).name != filename or "\\" in filename or Path(filename).suffix.lower() not in {".wav", ".mp3", ".flac", ".ogg", ".opus", ".aac", ".m4a"}:
             return {"ok": False, "cancelled": False, "error": "Invalid song file."}
-        if self.window is None:
+        if self._window is None:
             return {"ok": False, "cancelled": False, "error": "The desktop save dialog is unavailable."}
         suggested_name = Path(filename).with_suffix(".mp3").name
         try:
@@ -262,7 +401,7 @@ class SonoraBridge:
             if destination.suffix.lower() != ".mp3":
                 destination = destination.with_suffix(".mp3")
             response = urllib.request.urlopen(urllib.request.Request(
-                f"http://127.0.0.1:{BRIDGE_PORT}/api/download",
+                f"http://127.0.0.1:{self.port}/api/download",
                 data=json.dumps({"filename": filename, "destination": str(destination)}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -285,12 +424,25 @@ def main() -> int:
         missing = [name for name in required if not (ROOT / name).is_file()]
         try:
             import app_server
-            import imageio_ffmpeg
         except Exception as error:
             print(f"Self-test failed: {error}")
             return 2
         if missing:
             print(f"Self-test failed; missing bundled UI files: {', '.join(missing)}")
+            return 2
+        try:
+            ffmpeg = Path(app_server.ffmpeg_executable())
+            if not ffmpeg.is_file():
+                raise FileNotFoundError(ffmpeg)
+            result = subprocess.run([str(ffmpeg), "-version"], capture_output=True, text=True, timeout=15, check=False)
+            if result.returncode != 0 or "ffmpeg version 8.1.3" not in result.stdout.lower():
+                raise RuntimeError(result.stderr.strip() or "The packaged FFmpeg runtime failed its version check.")
+            required = ("avcodec-62.dll", "avfilter-11.dll", "avformat-62.dll", "avutil-60.dll", "swresample-6.dll", "libmp3lame-0.dll")
+            absent = [name for name in required if not (ffmpeg.parent / name).is_file()]
+            if absent:
+                raise FileNotFoundError(f"Missing FFmpeg libraries: {', '.join(absent)}")
+        except Exception as error:
+            print(f"Self-test failed; bundled FFmpeg runtime: {error}")
             return 2
         print("Sonora bundle self-test passed.")
         return 0
@@ -304,86 +456,75 @@ def main() -> int:
             show_message("Sonora Studio", f"The local Sonora bridge could not start.\n\n{error}", error=True)
             return 1
 
+    try:
+        configure_launch_log()
+    except OSError:
+        pass
+    sys.excepthook = report_uncaught_exception
+    print(f"Sonora startup logs: {LOG_DIR}")
+
     if not getattr(sys, "frozen", False) and sys.version_info < (3, 14):
         print("Sonora desktop needs Python 3.14 with pywebview installed.")
         return 1
     try:
         import webview
-    except ImportError:
-        print("Sonora's WebView2 desktop dependency is missing. Run: python -m pip install pywebview")
+    except Exception as error:
+        message = (
+            "Sonora could not load its desktop window component. "
+            "If this mentions pythonnet, CLR, or pywebview, the app package may be incomplete."
+        )
+        print(f"{message}\n{type(error).__name__}: {error}")
+        show_message("Sonora desktop startup failed", f"{message}\n\n{type(error).__name__}: {error}\n\nLog: {LOG_DIR / 'launcher.log'}", error=True)
         return 1
 
-    ace_python = find_ace_python(ACE_ROOT)
-    if not ace_python.is_file() or not (ACE_ROOT / "acestep" / "api_server.py").is_file():
+    runtime_version = webview2_runtime_version()
+    if not runtime_version:
         message = (
-            f"ACE-Step was not found at:\n{ACE_ROOT}\n\n"
-            "Install the official ACE-Step Windows portable package, then set SONORA_ACE_ROOT to its folder."
+            "The Microsoft Edge WebView2 Runtime is not installed. "
+            "Install Microsoft's Evergreen Runtime, then launch Sonora again."
         )
         print(message)
-        show_message("ACE-Step not set up", message, error=True)
+        show_message(
+            "WebView2 Runtime required",
+            f"{message}\n\nDownload: https://developer.microsoft.com/microsoft-edge/webview2/\n\n"
+            f"After installing, check the log here if Sonora still won't open:\n{LOG_DIR / 'launcher.log'}",
+            error=True,
+        )
         return 1
+    print(f"WebView2 Runtime: {runtime_version}")
+
+    status_window = None
+    try:
+        if not ensure_flash_license():
+            raise RuntimeError("The ACE Music v1 Flash model terms were not accepted. Sonora did not start the model service.")
+        host = flash_service_url()
+        if host is None:
+            status_window = StartupStatus()
+            host = ensure_flash_service(status_window)
+    except Exception as error:
+        if status_window is not None:
+            status_window.close()
+        print(f"ACE Music Flash startup failed: {error}")
+        show_message("ACE Music Flash startup", f"{error}\n\nLogs: {LOG_DIR}", error=True)
+        return 1
+    finally:
+        if status_window is not None:
+            status_window.close()
 
     try:
-        configure_launch_log()
-    except OSError as error:
-        print(f"Could not create startup logs: {error}")
-    print(f"Sonora startup logs: {LOG_DIR}")
-    env = setup_ace_environment()
-    ace_process = None
-    status_window = None
-    if not get_json(f"{API_URL}/health"):
-        print("Starting the local ACE-Step service. Its first startup can take a while while models download.")
-        try:
-            status_window = StartupStatus()
-        except Exception as error:
-            print(f"Could not display startup status: {error}")
-        ace_process = start_logged_process(
-            "ace-step.log",
-            [str(ace_python), "-m", "acestep.api_server"],
-            cwd=ACE_ROOT,
-            env=env,
-        )
-
-    deadline = time.monotonic() + 60 * 60
-    service_error = None
-    while time.monotonic() < deadline:
-        health = get_json(f"{API_URL}/health")
-        data = (health or {}).get("data", {})
-        if data.get("status") == "ok" and data.get("models_initialized"):
-            break
-        if status_window is not None and not status_window.update():
-            status_window.close()
-            return 1
-        if ace_process and ace_process.poll() is not None:
-            service_error = "ACE-Step stopped during startup. Check the runtime and model files."
-            break
-        time.sleep(0.5)
-    else:
-        service_error = f"ACE-Step is still loading. Check {LOG_DIR / 'ace-step.log'} and relaunch Sonora."
-    if status_window is not None:
-        status_window.close()
-    if service_error:
-        print(service_error)
-        show_message("Sonora startup", f"{service_error}\n\nLogs: {LOG_DIR / 'ace-step.log'}", error=True)
+        bridge_port, bridge = select_bridge_port()
+    except RuntimeError as error:
+        show_message("Sonora startup", str(error), error=True)
         return 1
-
+    studio_url = f"http://127.0.0.1:{bridge_port}/"
+    env = setup_flash_environment(host, bridge_port)
     bridge_process = None
-    bridge = get_json(f"http://127.0.0.1:{BRIDGE_PORT}/api/status")
-    if bridge is not None and bridge.get("bridgeVersion", 0) < 14:
-        print("An outdated Sonora bridge is still running; attempting a safe restart.")
-        if not stop_stale_bridge():
-            print("Close the older Sonora bridge and relaunch the desktop app to load the persistent sample library and sample editing tools.")
-            return 1
-        bridge = None
     if bridge is None:
-        if port_is_open(BRIDGE_PORT):
-            print(f"Port {BRIDGE_PORT} is occupied by a different service. Close it and relaunch Sonora.")
-            return 1
         if getattr(sys, "frozen", False):
             bridge_command = [sys.executable, "--bridge"]
             bridge_cwd = Path(sys.executable).resolve().parent
         else:
-            bridge_command = [str(ace_python), str(ROOT / "app_server.py")]
+            bridge_command = [sys.executable, str(ROOT / "app_server.py")]
             bridge_cwd = ROOT
         bridge_process = start_logged_process(
             "sonora-bridge.log",
@@ -393,8 +534,8 @@ def main() -> int:
         )
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            bridge = get_json(f"http://127.0.0.1:{BRIDGE_PORT}/api/status")
-            if bridge is not None:
+            bridge = get_json(f"http://127.0.0.1:{bridge_port}/api/status")
+            if bridge is not None and bridge.get("bridgeVersion", 0) >= 15:
                 break
             if bridge_process.poll() is not None:
                 print("The Sonora local bridge stopped during startup.")
@@ -402,28 +543,37 @@ def main() -> int:
                 return 1
             time.sleep(0.25)
         else:
-            print(f"The Sonora local bridge did not start on 127.0.0.1:{BRIDGE_PORT}.")
+            print(f"The Sonora local bridge did not start on 127.0.0.1:{bridge_port}.")
             return 1
-    if bridge.get("bridgeVersion", 0) < 14:
-        print("Close the older Sonora launcher window and restart the desktop app to load the persistent sample library and sample editing tools.")
+    if int(bridge.get("bridgeVersion", 0) or 0) < 15:
+        print("The current Sonora bridge is outdated; it was left untouched. Select another free local bridge port and restart.")
         return 1
     if not bridge.get("ok"):
-        print("ACE-Step is not ready yet. Close this window and launch Sonora again when its models have loaded.")
+        print("ACE Music Flash is not ready yet. Check the ACE Music Flash log in the Sonora logs folder and relaunch.")
         return 1
 
     print("Sonora Studio is running locally. Close its window to leave the app.")
-    bridge_api = SonoraBridge()
-    bridge_api.window = webview.create_window(
-        "Sonora Studio",
-        STUDIO_URL,
-        js_api=bridge_api,
-        width=1390,
-        height=920,
-        min_size=(760, 650),
-        background_color="#111210",
-    )
+    bridge_api = SonoraBridge(bridge_port)
     try:
+        bridge_api._window = webview.create_window(
+            "Sonora Studio",
+            studio_url,
+            js_api=bridge_api,
+            width=1390,
+            height=920,
+            min_size=(760, 650),
+            background_color="#111210",
+        )
         webview.start(gui="edgechromium", debug=False)
+    except Exception as error:
+        print(f"Sonora's WebView2 window failed to open: {type(error).__name__}: {error}")
+        show_message(
+            "Sonora window failed to open",
+            f"{type(error).__name__}: {error}\n\n"
+            f"Check the WebView2 Runtime and restart Sonora.\nLog: {LOG_DIR / 'launcher.log'}",
+            error=True,
+        )
+        return 1
     finally:
         if bridge_process is not None and bridge_process.poll() is None:
             bridge_process.terminate()

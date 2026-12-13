@@ -1,4 +1,4 @@
-"""Local-only bridge between the Sonora browser UI and ACE-Step."""
+"""Local-only bridge between the Sonora browser UI and ACE Music v1 Flash."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -19,21 +20,33 @@ from pathlib import Path
 
 from sonora_config import APP_DIR as ROOT, OUTPUT_DIR
 
+
+def ffmpeg_executable() -> str:
+    """Locate Sonora's separately replaceable FFmpeg runtime."""
+    override = os.environ.get("SONORA_FFMPEG_DIR", "").strip()
+    candidates = [Path(override) / "ffmpeg.exe"] if override else []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "ffmpeg" / "ffmpeg.exe")
+        candidates.append(Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "ffmpeg" / "ffmpeg.exe")
+    else:
+        candidates.append(Path(__file__).resolve().parent / "third_party" / "ffmpeg-lgpl" / "binaries" / "ffmpeg.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    if getattr(sys, "frozen", False):
+        raise FileNotFoundError("Sonora's local FFmpeg runtime is missing. Repair the installation or restore its ffmpeg folder.")
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("SONORA_PORT", "5174"))
-ACE_URL = os.environ.get("ACESTEP_API_URL", "http://127.0.0.1:8001").rstrip("/")
+FLASH_URL = os.environ.get("ACEMUSIC_HOST", "http://127.0.0.1:23765").rstrip("/")
 SAMPLE_DIR = OUTPUT_DIR / "Samples"
 TASKS: dict[str, dict] = {}
-REFERENCES: dict[str, Path] = {}
-OUTPUT_FILES: set[str] = set()
-BLEND_FILES: set[Path] = set()
 MAX_BODY_BYTES = 256_000
-MAX_REFERENCE_BYTES = 50 * 1024 * 1024
-MAX_ANALYSIS_BYTES = 50 * 1024 * 1024
+MAX_SAMPLE_BYTES = 50 * 1024 * 1024
 MAX_CAPTION_CHARS = 512
 REFERENCE_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus"}
-ANALYSES: dict[str, dict] = {}
-ANALYSIS_TIMEOUT_SECONDS = 30 * 60
 POLL_INTERVAL = 2
 TASK_TIMEOUT_SECONDS = 30 * 60
 
@@ -47,7 +60,7 @@ class BridgeError(Exception):
 def api_request(path: str, *, payload: dict | None = None, timeout: int = 30):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     request = urllib.request.Request(
-        f"{ACE_URL}{path}",
+        f"{FLASH_URL}{path}",
         data=data,
         headers={"Content-Type": "application/json", "Accept": "application/json"} if data is not None else {"Accept": "application/json"},
         method="POST" if data is not None else "GET",
@@ -57,76 +70,17 @@ def api_request(path: str, *, payload: dict | None = None, timeout: int = 30):
     except urllib.error.HTTPError as error:
         detail = error.read(2048).decode("utf-8", "replace")
         try:
-            detail = json.loads(detail).get("detail", detail)
+            detail = json.loads(detail).get("error", detail)
         except (json.JSONDecodeError, AttributeError):
             pass
-        raise BridgeError(f"ACE-Step returned HTTP {error.code}: {detail}", 502) from error
+        raise BridgeError(f"ACE Music Flash returned HTTP {error.code}: {detail}", 502) from error
     except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise BridgeError("Can't reach ACE-Step at 127.0.0.1:8001. Start the local studio launcher and try again.", 503) from error
+        raise BridgeError(f"Can't reach ACE Music Flash at {FLASH_URL}. Start the local studio launcher and try again.", 503) from error
 
 
 def read_json_response(response) -> dict:
     with response:
         return json.loads(response.read().decode("utf-8"))
-
-
-def result_items(response_json: dict) -> list[dict]:
-    data = response_json.get("data")
-    if not isinstance(data, list) or not data:
-        raise BridgeError("ACE-Step returned an empty generation result.")
-    item = data[0]
-    result = item.get("result", "[]")
-    if isinstance(result, str):
-        try:
-            result = json.loads(result)
-        except json.JSONDecodeError:
-            result = []
-    if isinstance(result, list) and result:
-        return [{**item, **result_item} for result_item in result if isinstance(result_item, dict)]
-    return [item]
-
-
-def result_item(response_json: dict) -> dict:
-    return result_items(response_json)[0]
-
-
-def api_upload_request(path: str, *, fields: dict[str, str], file_field: str, filename: str, audio_bytes: bytes, timeout: int = 30):
-    boundary = f"----SonoraBoundary{uuid.uuid4().hex}"
-    safe_filename = Path(filename).name.replace('"', "_").replace("\r", "_").replace("\n", "_")
-    content_type = mimetypes.guess_type(safe_filename)[0] or "application/octet-stream"
-    chunks = []
-    for name, value in fields.items():
-        chunks.extend([
-            f"--{boundary}\r\n".encode("ascii"),
-            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("ascii"),
-            value.encode("utf-8"),
-            b"\r\n",
-        ])
-    chunks.extend([
-        f"--{boundary}\r\n".encode("ascii"),
-        f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_filename}"\r\n'.encode("utf-8"),
-        f"Content-Type: {content_type}\r\n\r\n".encode("ascii"),
-        audio_bytes,
-        b"\r\n",
-        f"--{boundary}--\r\n".encode("ascii"),
-    ])
-    request = urllib.request.Request(
-        f"{ACE_URL}{path}",
-        data=b"".join(chunks),
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Accept": "application/json"},
-        method="POST",
-    )
-    try:
-        return urllib.request.urlopen(request, timeout=timeout)
-    except urllib.error.HTTPError as error:
-        detail = error.read(2048).decode("utf-8", "replace")
-        try:
-            detail = json.loads(detail).get("detail", detail)
-        except (json.JSONDecodeError, AttributeError):
-            pass
-        raise BridgeError(f"ACE-Step returned HTTP {error.code}: {detail}", 502) from error
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise BridgeError("Can't reach ACE-Step at 127.0.0.1:8001. Start the local studio launcher and try again.", 503) from error
 
 
 def safe_song_name(title: str) -> str:
@@ -196,7 +150,6 @@ def build_music_caption(payload: dict, vocal_preset: str) -> str:
 
 
 def blend_sample_audio(audio_bytes: bytes, sample_path: Path, level: int, mode: str, bpm: int = 96, beats_per_hit: int = 4, role: str = "beat") -> bytes:
-    import imageio_ffmpeg
     import numpy as np
     import soundfile as sf
     from scipy.signal import resample_poly
@@ -205,7 +158,7 @@ def blend_sample_audio(audio_bytes: bytes, sample_path: Path, level: int, mode: 
     source, sample_rate = sf.read(io.BytesIO(audio_bytes), dtype="float32", always_2d=True)
     if not len(source):
         raise ValueError("The generated song was empty.")
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    ffmpeg = ffmpeg_executable()
     decoded = subprocess.run(
         [ffmpeg, "-v", "error", "-i", "pipe:0", "-t", "30", "-f", "wav", "-ac", "2", "-ar", str(sample_rate), "pipe:1"],
         input=sample_path.read_bytes(),
@@ -296,20 +249,6 @@ def blend_sample_audio(audio_bytes: bytes, sample_path: Path, level: int, mode: 
     output = io.BytesIO()
     sf.write(output, mixed, sample_rate, format="WAV", subtype="PCM_16")
     return output.getvalue()
-
-
-def cleanup_task_sample(task_id: str) -> None:
-    task = TASKS.get(task_id, {})
-    sample_paths = task.get("samplePaths", [])
-    if task.get("samplePath"):
-        sample_paths = [*sample_paths, task["samplePath"]]
-    for sample_path in sample_paths:
-        path = Path(sample_path)
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        BLEND_FILES.discard(path)
 
 
 def master_audio(audio_bytes: bytes, settings: dict) -> bytes:
@@ -425,13 +364,154 @@ class SonoraHandler(BaseHTTPRequestHandler):
         samples.sort(key=lambda sample: sample["modified"], reverse=True)
         self.send_json({"samples": samples, "folder": str(SAMPLE_DIR)})
 
+    def send_flash_task(self, task_id: str) -> None:
+        task = TASKS.get(task_id)
+        if not task:
+            self.send_json({"error": "Generation task not found."}, 404)
+            return
+        if time.time() - task.get("created", time.time()) > TASK_TIMEOUT_SECONDS:
+            TASKS.pop(task_id, None)
+            self.send_json({"status": "failed", "error": "Song generation timed out. Check the local studio and try again."})
+            return
+
+        created_output_paths: list[Path] = []
+        try:
+            sessions = task["sessions"]
+            states = task["sessionState"]
+            for session_id in sessions:
+                state = states[session_id]
+                if state["status"] in {"created", "queued"}:
+                    session = read_json_response(api_request(f"/api/sessions/{session_id}", timeout=10))
+                    queued_status = str(session.get("status", state["status"]))
+                    if queued_status in {"created", "queued"}:
+                        state["status"] = queued_status
+                        continue
+                    state["status"] = queued_status
+
+                try:
+                    page = read_json_response(api_request(
+                        f"/api/sessions/{session_id}/events?since={state['seq']}", timeout=20,
+                    ))
+                except BridgeError as error:
+                    message = str(error).casefold()
+                    if "http 400" not in message or not (
+                        "os error 2" in message or "cannot find the file specified" in message
+                    ):
+                        raise
+                    session = read_json_response(api_request(f"/api/sessions/{session_id}", timeout=10))
+                    queued_status = str(session.get("status", state["status"]))
+                    if queued_status in {"created", "queued", "running"}:
+                        state["status"] = queued_status
+                        continue
+                    raise
+                for event in page.get("events", []):
+                    state["seq"] = max(state["seq"], int(event.get("seq", state["seq"])))
+                    if event.get("event") == "metadata":
+                        metadata = event.get("metadata", {})
+                        if metadata.get("duration"):
+                            state["duration"] = float(metadata["duration"])
+                    elif event.get("event") == "audio":
+                        sample_rate = int(event.get("sample_rate") or 48000)
+                        state["audioSeconds"] = max(state["audioSeconds"], float(event.get("end", 0)) / sample_rate)
+                    elif event.get("event") == "lm_progress":
+                        state["stage"] = str(event.get("stage", "Composing"))
+                    elif event.get("event") == "error":
+                        state["error"] = str(event.get("message", "ACE Music Flash could not finish this song."))
+                state["status"] = str(page.get("status", state["status"]))
+                if state["status"] == "failed" and not state.get("error"):
+                    state["error"] = "ACE Music Flash could not finish this song. Check the local engine log and try again."
+
+            failed = next((states[sid] for sid in sessions if states[sid]["status"] in {"failed", "stopped"}), None)
+            if failed:
+                TASKS.pop(task_id, None)
+                self.send_json({"status": "failed", "error": failed.get("error") or "Generation was stopped before the song was complete."})
+                return
+
+            if not all(states[sid]["status"] == "complete" for sid in sessions):
+                progress = []
+                for sid in sessions:
+                    state = states[sid]
+                    if state["status"] == "complete":
+                        progress.append(1.0)
+                    elif state["duration"]:
+                        progress.append(min(0.98, state["audioSeconds"] / state["duration"]))
+                    else:
+                        progress.append(0.05 if state["status"] == "running" else 0.0)
+                current = next((index for index, sid in enumerate(sessions) if states[sid]["status"] != "complete"), 0)
+                stage = states[sessions[current]].get("stage", "Composing")
+                percent = sum(progress) / max(len(progress), 1)
+                self.send_json({
+                    "status": "running",
+                    "progress": percent,
+                    "stage": f"Take {current + 1} of {len(sessions)} · {stage}",
+                    "progressText": f"ACE Music Flash is generating take {current + 1} of {len(sessions)} locally…",
+                })
+                return
+
+            saved_tracks = []
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            for index, session_id in enumerate(sessions, start=1):
+                with api_request(f"/api/sessions/{session_id}/flac", timeout=300) as audio_response:
+                    audio_bytes = audio_response.read()
+                    content_type = audio_response.headers.get("Content-Type", "audio/flac")
+                if not audio_bytes:
+                    raise BridgeError("ACE Music Flash returned an empty audio file.")
+                extension = ".flac"
+                if task.get("sampleBlend", {}).get("enabled"):
+                    for sample_path in task.get("samplePaths", []):
+                        audio_bytes = blend_sample_audio(
+                            audio_bytes, Path(sample_path), task["sampleBlend"].get("level", 25),
+                            task["sampleBlend"].get("mode", "repeat"), task.get("bpm", 96),
+                            task["sampleBlend"].get("beats", 4), task["sampleBlend"].get("role", "beat"),
+                        )
+                    extension, content_type = ".wav", "audio/wav"
+                if task.get("mastering", {}).get("enabled"):
+                    audio_bytes = master_audio(audio_bytes, task["mastering"])
+                    extension, content_type = ".wav", "audio/wav"
+                take_suffix = f"-take-{index:02d}" if len(sessions) > 1 else ""
+                filename = f"{safe_song_name(task['title'])}{take_suffix}-{uuid.uuid4().hex[:8]}{extension}"
+                output_path = OUTPUT_DIR / filename
+                temporary_output = None
+                try:
+                    temporary = tempfile.NamedTemporaryFile(prefix=".sonora-", suffix=extension, dir=OUTPUT_DIR, delete=False)
+                    temporary_output = Path(temporary.name)
+                    with temporary:
+                        temporary.write(audio_bytes)
+                    os.replace(temporary_output, output_path)
+                    temporary_output = None
+                finally:
+                    if temporary_output is not None:
+                        temporary_output.unlink(missing_ok=True)
+                created_output_paths.append(output_path)
+                saved_tracks.append({
+                    "audioUrl": f"/api/audio/{urllib.parse.quote(filename)}",
+                    "downloadName": filename,
+                    "contentType": content_type,
+                    "duration": states[session_id].get("duration"),
+                    "take": index,
+                })
+            if not saved_tracks:
+                raise BridgeError("ACE Music Flash finished, but returned no usable audio.")
+            first_track = saved_tracks[0]
+            self.send_json({"status": "succeeded", **first_track, "tracks": saved_tracks, "mastered": bool(task.get("mastering", {}).get("enabled"))})
+            TASKS.pop(task_id, None)
+        except BridgeError as error:
+            for output_path in created_output_paths:
+                output_path.unlink(missing_ok=True)
+            TASKS.pop(task_id, None)
+            self.send_json({"status": "failed", "error": str(error)}, error.status)
+        except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError, ImportError) as error:
+            for output_path in created_output_paths:
+                output_path.unlink(missing_ok=True)
+            TASKS.pop(task_id, None)
+            self.send_json({"status": "failed", "error": f"Couldn't retrieve the generated song: {error}"}, 502)
+
     def send_sample_waveform(self, sample_path: Path) -> None:
         try:
-            import imageio_ffmpeg
             import numpy as np
 
             decoded = subprocess.run(
-                [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(sample_path), "-t", "30", "-ac", "1", "-ar", "2000", "-f", "f32le", "pipe:1"],
+                [ffmpeg_executable(), "-v", "error", "-i", str(sample_path), "-t", "30", "-ac", "1", "-ar", "2000", "-f", "f32le", "pipe:1"],
                 capture_output=True,
                 check=False,
                 timeout=45,
@@ -508,215 +588,30 @@ class SonoraHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/status":
             try:
-                health = read_json_response(api_request("/health", timeout=5))
-                data = health.get("data", {})
+                identity = read_json_response(api_request("/api/identity", timeout=5))
+                if identity.get("service") != "acemusic":
+                    raise BridgeError(f"The service at {FLASH_URL} is not ACE Music.", 503)
+                info = read_json_response(api_request("/api/info", timeout=5))
                 self.send_json({
-                    "bridgeVersion": 14,
-                    "ok": data.get("status") == "ok",
-                    "modelsInitialized": bool(data.get("models_initialized")),
-                    "lmInitialized": bool(data.get("llm_initialized")),
-                    "model": data.get("loaded_model", ""),
-                    "lmModel": data.get("loaded_lm_model", ""),
+                    "bridgeVersion": 15,
+                    "ok": info.get("readiness") == "ready",
+                    "modelsInitialized": info.get("readiness") == "ready",
+                    "lmInitialized": info.get("readiness") == "ready",
+                    "model": "ACE Music v1 Flash",
+                    "lmModel": info.get("flash_precision", ""),
+                    "engine": "ACE Music v1 Flash",
+                    "readiness": info.get("readiness", "unknown"),
+                    "supportsAnalysis": False,
+                    "supportsPolish": False,
+                    "supportsSampleReference": False,
+                    "host": FLASH_URL,
                 })
             except BridgeError as error:
-                self.send_json({"ok": False, "modelsInitialized": False, "error": str(error)}, 200)
-            return
-
-        if parsed.path.startswith("/api/reference/"):
-            reference_id = parsed.path.removeprefix("/api/reference/")
-            reference_path = REFERENCES.get(reference_id)
-            if not reference_path or not reference_path.is_file():
-                self.send_error(404)
-                return
-            content_type = mimetypes.guess_type(reference_path.name)[0] or "audio/wav"
-            body = reference_path.read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(body)
-            return
-
-        if parsed.path.startswith("/api/analysis/"):
-            task_id = parsed.path.removeprefix("/api/analysis/")
-            analysis = ANALYSES.get(task_id)
-            if not analysis:
-                self.send_json({"error": "Audio analysis task not found."}, 404)
-                return
-            if time.time() - analysis["created"] > ANALYSIS_TIMEOUT_SECONDS:
-                ANALYSES.pop(task_id, None)
-                self.send_json({"status": "failed", "error": "Audio analysis timed out. Check the local studio and try a shorter file."})
-                return
-            if analysis.get("result"):
-                self.send_json({"status": "succeeded", "analysis": analysis["result"]})
-                return
-            try:
-                response = read_json_response(api_request("/query_result", payload={"task_id_list": [task_id]}, timeout=15))
-                item = result_item(response)
-                status = item.get("status", 0)
-                if status == 0:
-                    self.send_json({"status": "running", "progressText": item.get("progress_text") or "Analyzing audio locally…"})
-                elif status == 2:
-                    ANALYSES.pop(task_id, None)
-                    self.send_json({"status": "failed", "error": item.get("error") or item.get("progress_text") or "Audio analysis failed."})
-                elif status == 1:
-                    details = item.get("metas") if isinstance(item.get("metas"), dict) else {}
-                    result = {
-                        "filename": analysis["filename"],
-                        "bpm": item.get("bpm") or details.get("bpm"),
-                        "keyScale": item.get("keyscale") or details.get("keyscale"),
-                        "timeSignature": item.get("timesignature") or details.get("timesignature"),
-                        "duration": item.get("duration") or details.get("duration"),
-                        "genre": item.get("genre") or details.get("genres") or details.get("genre"),
-                        "caption": item.get("prompt") or details.get("caption"),
-                        "lyrics": item.get("lyrics") or details.get("lyrics"),
-                        "language": item.get("language") or details.get("language"),
-                    }
-                    ANALYSES.pop(task_id, None)
-                    self.send_json({"status": "succeeded", "analysis": result})
-                else:
-                    ANALYSES.pop(task_id, None)
-                    self.send_json({"status": "failed", "error": "ACE-Step returned an unknown analysis status."})
-            except BridgeError as error:
-                ANALYSES.pop(task_id, None)
-                self.send_json({"status": "failed", "error": str(error)}, error.status)
+                self.send_json({"ok": False, "modelsInitialized": False, "engine": "ACE Music v1 Flash", "error": str(error)}, 200)
             return
 
         if parsed.path.startswith("/api/tasks/"):
-            task_id = parsed.path.removeprefix("/api/tasks/")
-            if task_id not in TASKS:
-                self.send_json({"error": "Generation task not found."}, 404)
-                return
-            task_created = TASKS[task_id].get("created", time.time())
-            if time.time() - task_created > TASK_TIMEOUT_SECONDS:
-                cleanup_task_sample(task_id)
-                self.send_json({"status": "failed", "error": "Song generation timed out. Check the local studio and try again."})
-                return
-            try:
-                response = read_json_response(api_request("/query_result", payload={"task_id_list": [task_id]}, timeout=15))
-                item = result_item(response)
-                status = item.get("status", 0)
-                if status == 0:
-                    self.send_json({
-                        "status": "running",
-                        "progress": item.get("progress", 0),
-                        "stage": item.get("stage", "Generating your song"),
-                        "progressText": item.get("progress_text", ""),
-                    })
-                elif status == 2:
-                    cleanup_task_sample(task_id)
-                    self.send_json({"status": "failed", "error": item.get("error") or item.get("progress_text") or "Music generation failed. Try a shorter song or simpler style."})
-                elif status == 1:
-                    task = TASKS[task_id]
-                    mastering = task.get("mastering", {})
-                    title = safe_song_name(task["title"])
-                    result_variants = result_items(response)
-                    saved_tracks = []
-                    created_output_paths = []
-                    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-                    for variant_index, variant in enumerate(result_variants, start=1):
-                        audio_path = str(variant.get("file", ""))
-                        if not audio_path:
-                            continue
-                        if audio_path.startswith("/v1/audio?"):
-                            audio_url = audio_path
-                            file_query = urllib.parse.parse_qs(urllib.parse.urlsplit(audio_path).query)
-                            source_path = file_query.get("path", [""])[0]
-                            extension = Path(source_path).suffix.lower()
-                        else:
-                            if not Path(audio_path).is_file():
-                                continue
-                            audio_url = "/v1/audio?" + urllib.parse.urlencode({"path": audio_path})
-                            extension = Path(audio_path).suffix.lower()
-                        with api_request(audio_url, timeout=120) as audio_response:
-                            audio_bytes = audio_response.read()
-                            content_type = audio_response.headers.get("Content-Type", "audio/wav")
-                        if not audio_bytes:
-                            continue
-                        if task.get("sampleBlend", {}).get("enabled"):
-                            sample_paths = task.get("samplePaths", []) or ([task["samplePath"]] if task.get("samplePath") else [])
-                            for sample_path in sample_paths:
-                                audio_bytes = blend_sample_audio(
-                                    audio_bytes,
-                                    Path(sample_path),
-                                    task["sampleBlend"].get("level", 25),
-                                    task["sampleBlend"].get("mode", "repeat"),
-                                    task.get("bpm", 96),
-                                    task["sampleBlend"].get("beats", 4),
-                                    task["sampleBlend"].get("role", "beat"),
-                                )
-                            extension = ".wav"
-                            content_type = "audio/wav"
-                        if mastering.get("enabled"):
-                            audio_bytes = master_audio(audio_bytes, mastering)
-                            extension = ".wav"
-                            content_type = "audio/wav"
-                        if extension not in {".mp3", ".wav", ".flac", ".ogg", ".opus", ".aac"}:
-                            extension = ".wav"
-                        take_suffix = f"-take-{variant_index:02d}" if len(result_variants) > 1 else ""
-                        filename = f"{title}{take_suffix}-{uuid.uuid4().hex[:8]}{extension}"
-                        output_path = OUTPUT_DIR / filename
-                        temporary_output = None
-                        try:
-                            temporary = tempfile.NamedTemporaryFile(prefix=".sonora-", suffix=extension, dir=OUTPUT_DIR, delete=False)
-                            temporary_output = Path(temporary.name)
-                            with temporary:
-                                temporary.write(audio_bytes)
-                            os.replace(temporary_output, output_path)
-                            temporary_output = None
-                        finally:
-                            if temporary_output is not None:
-                                temporary_output.unlink(missing_ok=True)
-                        created_output_paths.append(output_path)
-                        OUTPUT_FILES.add(filename)
-                        saved_tracks.append({
-                            "audioUrl": f"/api/audio/{urllib.parse.quote(filename)}",
-                            "downloadName": filename,
-                            "contentType": content_type,
-                            "duration": variant.get("metas", {}).get("duration"),
-                            "take": variant_index,
-                        })
-                    if not saved_tracks:
-                        cleanup_task_sample(task_id)
-                        detail = item.get("progress_text") or "ACE-Step finished, but did not return any usable audio files."
-                        if "ffmpeg" in detail.lower():
-                            detail = "ACE-Step could not export audio. This studio uses WAV output, which does not require FFmpeg; restart the studio bridge and retry."
-                        self.send_json({"status": "failed", "error": detail})
-                        return
-                    first_track = saved_tracks[0]
-                    self.send_json({
-                        "status": "succeeded",
-                        **first_track,
-                        "tracks": saved_tracks,
-                        "mastered": bool(mastering.get("enabled")),
-                    })
-                    cleanup_task_sample(task_id)
-                else:
-                    cleanup_task_sample(task_id)
-                    self.send_json({"status": "failed", "error": "ACE-Step returned an unknown task status."})
-            except BridgeError as error:
-                for output_path in locals().get("created_output_paths", []):
-                    try:
-                        output_path.unlink(missing_ok=True)
-                        OUTPUT_FILES.discard(output_path.name)
-                    except OSError:
-                        pass
-                cleanup_task_sample(task_id)
-                self.send_json({"status": "failed", "error": str(error)}, error.status)
-            except Exception as error:
-                for output_path in locals().get("created_output_paths", []):
-                    try:
-                        output_path.unlink(missing_ok=True)
-                        OUTPUT_FILES.discard(output_path.name)
-                    except OSError:
-                        pass
-                cleanup_task_sample(task_id)
-                expected_errors = (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError, ImportError)
-                if not isinstance(error, expected_errors):
-                    raise
-                self.send_json({"status": "failed", "error": f"Couldn't retrieve the generated song: {error}"}, 502)
+            self.send_flash_task(parsed.path.removeprefix("/api/tasks/"))
             return
 
         if parsed.path.startswith("/api/audio/"):
@@ -792,74 +687,11 @@ class SonoraHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def polish_music_brief(self) -> None:
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 16_384:
-                raise BridgeError("The music brief is empty or too large.", 413)
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise BridgeError("Invalid music brief.", 400)
-            caption = str(payload.get("caption", "")).strip()[:MAX_CAPTION_CHARS]
-            if not caption:
-                raise BridgeError("Add a genre, music direction, instruments, or arrangement before polishing.", 400)
-            metadata = {
-                "bpm": payload.get("bpm"),
-                "key": str(payload.get("keyScale", ""))[:40],
-                "time_signature": str(payload.get("timeSignature", ""))[:8],
-                "language": str(payload.get("language", ""))[:16],
-            }
-            response = read_json_response(api_request("/format_input", payload={
-                "prompt": caption,
-                "lyrics": "",
-                "time_signature": metadata["time_signature"],
-                "param_obj": json.dumps(metadata),
-            }, timeout=180))
-            if response.get("error"):
-                raise BridgeError(str(response["error"]))
-            formatted = response.get("data") if isinstance(response.get("data"), dict) else {}
-            polished = str(formatted.get("caption", "")).strip()
-            if not polished:
-                raise BridgeError("ACE-Step did not return a polished music description.")
-            self.send_json({"caption": polished[:MAX_CAPTION_CHARS], "originalCaption": caption})
-        except BridgeError as error:
-            self.send_json({"error": str(error)}, error.status)
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as error:
-            self.send_json({"error": f"Invalid music brief: {error}"}, 400)
-
-    def analyze_audio(self) -> None:
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length >= MAX_ANALYSIS_BYTES:
-                raise BridgeError("Choose a non-empty audio file smaller than 50 MB.", 413)
-            filename = urllib.parse.unquote(self.headers.get("X-Filename", "audio.wav"))
-            extension = Path(filename).suffix.lower()
-            if extension not in REFERENCE_EXTENSIONS:
-                raise BridgeError("Use a WAV, MP3, FLAC, OGG, M4A, AAC, or OPUS audio file.", 415)
-            audio_bytes = self.rfile.read(length)
-            if len(audio_bytes) != length:
-                raise BridgeError("The audio upload was incomplete. Try again.", 400)
-            response = read_json_response(api_upload_request("/release_task", fields={
-                "full_analysis_only": "true",
-                "model": "acestep-v15-turbo",
-                "lm_model_path": "acestep-5Hz-lm-0.6B",
-                "lm_backend": "pt",
-            }, file_field="src_audio", filename=Path(filename).name, audio_bytes=audio_bytes, timeout=60))
-            task_id = response.get("data", {}).get("task_id")
-            if not task_id:
-                raise BridgeError(response.get("error") or "ACE-Step did not accept the audio analysis request.")
-            ANALYSES[task_id] = {"filename": Path(filename).name, "result": None, "created": time.time()}
-            self.send_json({"taskId": task_id, "status": "queued"}, 202)
-        except BridgeError as error:
-            self.send_json({"error": str(error)}, error.status)
-        except (OSError, ValueError, TypeError) as error:
-            self.send_json({"error": f"Couldn't analyze this audio: {error}"}, 502)
-
     def upload_sample(self) -> None:
         temporary_path = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length >= MAX_REFERENCE_BYTES:
+            if length <= 0 or length >= MAX_SAMPLE_BYTES:
                 raise BridgeError("Choose a non-empty audio file smaller than 50 MB.", 413)
             filename = urllib.parse.unquote(self.headers.get("X-Filename", "sample.wav"))
             extension = Path(filename).suffix.lower()
@@ -873,9 +705,8 @@ class SonoraHandler(BaseHTTPRequestHandler):
             temporary_path = Path(temporary.name)
             with temporary:
                 temporary.write(audio_bytes)
-            import imageio_ffmpeg
             checked = subprocess.run(
-                [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(temporary_path), "-t", "0.1", "-f", "null", "-"],
+                [ffmpeg_executable(), "-v", "error", "-i", str(temporary_path), "-t", "0.1", "-f", "null", "-"],
                 capture_output=True, text=True, check=False, timeout=45,
             )
             if checked.returncode != 0:
@@ -927,9 +758,8 @@ class SonoraHandler(BaseHTTPRequestHandler):
             temporary = tempfile.NamedTemporaryFile(prefix=".sonora-cut-", suffix=".wav", dir=SAMPLE_DIR, delete=False)
             temporary_path = Path(temporary.name)
             temporary.close()
-            import imageio_ffmpeg
             completed = subprocess.run(
-                [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-y", "-i", str(source_path), "-ss", f"{start:.4f}", "-t", f"{trim_duration:.4f}", "-vn", "-af", ",".join(filters), "-ar", "44100", "-c:a", "pcm_s16le", str(temporary_path)],
+                [ffmpeg_executable(), "-nostdin", "-v", "error", "-y", "-i", str(source_path), "-ss", f"{start:.4f}", "-t", f"{trim_duration:.4f}", "-vn", "-af", ",".join(filters), "-ar", "44100", "-c:a", "pcm_s16le", str(temporary_path)],
                 capture_output=True, text=True, check=False, timeout=90,
             )
             if completed.returncode != 0 or not temporary_path.is_file() or temporary_path.stat().st_size <= 44:
@@ -952,44 +782,6 @@ class SonoraHandler(BaseHTTPRequestHandler):
             if temporary_path:
                 temporary_path.unlink(missing_ok=True)
 
-    def upload_reference(self) -> None:
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length >= MAX_REFERENCE_BYTES:
-                raise BridgeError("Choose a non-empty audio file smaller than 50 MB.", 413)
-            filename = urllib.parse.unquote(self.headers.get("X-Filename", "inspiration.wav"))
-            extension = Path(filename).suffix.lower()
-            if extension not in REFERENCE_EXTENSIONS:
-                raise BridgeError("Use a WAV, MP3, FLAC, OGG, M4A, AAC, or OPUS audio file.", 415)
-            audio_bytes = self.rfile.read(length)
-            if len(audio_bytes) != length:
-                raise BridgeError("The inspiration audio upload was incomplete. Try again.", 400)
-            reference_id = uuid.uuid4().hex
-            descriptor, path = tempfile.mkstemp(prefix="sonora-reference-", suffix=extension, dir=tempfile.gettempdir())
-            os.close(descriptor)
-            reference_path = Path(path)
-            try:
-                reference_path.write_bytes(audio_bytes)
-                BLEND_FILES.add(reference_path)
-            except OSError:
-                reference_path.unlink(missing_ok=True)
-                raise
-            for old_path in REFERENCES.values():
-                if old_path in {Path(task.get("samplePath", "")) for task in TASKS.values() if task.get("samplePath")}:
-                    continue
-                try:
-                    old_path.unlink(missing_ok=True)
-                    BLEND_FILES.discard(old_path)
-                except OSError:
-                    pass
-            REFERENCES.clear()
-            REFERENCES[reference_id] = reference_path
-            self.send_json({"referenceId": reference_id, "filename": Path(filename).name})
-        except BridgeError as error:
-            self.send_json({"error": str(error)}, error.status)
-        except (OSError, ValueError) as error:
-            self.send_json({"error": f"Couldn't save the inspiration audio: {error}"}, 500)
-
     def do_DELETE(self) -> None:
         if not self.local_request_only():
             return
@@ -1005,37 +797,134 @@ class SonoraHandler(BaseHTTPRequestHandler):
                     return
             self.send_json({"ok": True})
             return
-        if not route.startswith("/api/reference/"):
-            self.send_error(404)
-            return
-        reference_id = route.removeprefix("/api/reference/")
-        reference_path = REFERENCES.pop(reference_id, None)
-        if reference_path and reference_path not in {Path(task.get("samplePath", "")) for task in TASKS.values() if task.get("samplePath")}:
-            try:
-                reference_path.unlink(missing_ok=True)
-                BLEND_FILES.discard(reference_path)
-            except OSError:
-                pass
-        self.send_json({"ok": True})
+        self.send_error(404)
+
+    def start_flash_generation(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > MAX_BODY_BYTES:
+                raise BridgeError("The song brief is empty or too large.", 413)
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise BridgeError("Invalid song brief.", 400)
+            lyrics = str(payload.get("lyrics", ""))[:10_000]
+            title = str(payload.get("title", "Untitled song"))[:64].strip() or "Untitled song"
+            genre = str(payload.get("genre", "Indie pop"))[:160].strip() or "Any genre"
+            vocals = str(payload.get("vocals", "Female vocals"))[:40].strip()
+            key_scale = str(payload.get("keyScale", ""))[:40].strip()
+            time_signature = str(payload.get("timeSignature", ""))[:8].strip()
+            if time_signature and time_signature not in {"2", "3", "4", "6"}:
+                raise BridgeError("Choose a supported meter: 2/4, 3/4, 4/4, or 6/8.", 400)
+            style_prompt = str(payload.get("stylePrompt", ""))[:4_000].strip()
+            vocal_balance = str(payload.get("vocalBalance", "balanced"))
+            if vocal_balance not in {"vocal-forward", "balanced", "music-forward"}:
+                vocal_balance = "balanced"
+            if not lyrics.strip() and vocals != "Instrumental":
+                raise BridgeError("Add some lyrics, or select Instrumental vocals.", 400)
+            sample_ids_raw = payload.get("sampleIds", [])
+            if not isinstance(sample_ids_raw, list):
+                sample_ids_raw = []
+            sample_ids = list(dict.fromkeys(str(sample_id)[:100] for sample_id in sample_ids_raw))
+            if len(sample_ids) > 16:
+                raise BridgeError("Select 16 samples or fewer for one generation.", 400)
+            sample_paths = []
+            if bool(payload.get("sampleBlend", {}).get("enabled", False)):
+                for sample_id in sample_ids:
+                    sample_path = sample_path_for_id(sample_id)
+                    if not sample_path:
+                        raise BridgeError(f"Sample {sample_id!r} is no longer in the local library. Refresh the sample list and try again.", 400)
+                    sample_paths.append(sample_path)
+                if not sample_paths:
+                    raise BridgeError("Select at least one library sample before enabling the audible blend.", 400)
+            take_count = max(1, min(2, int(payload.get("takeCount", 2))))
+            bpm = max(30, min(300, int(payload.get("bpm", 96))))
+            if style_prompt and bool(payload.get("polishedCaption", False)):
+                caption = style_prompt
+            else:
+                vocal_preset = {
+                    "Instrumental": "instrumental, no vocals",
+                    "Duet": "male and female duet vocals",
+                    "Male vocals": "male lead vocals",
+                    "Female vocals": "female lead vocals",
+                }.get(vocals, "")
+                caption = build_music_caption({**payload, "genre": genre, "vocalBalance": vocal_balance, "stylePrompt": style_prompt}, vocal_preset)
+            if key_scale:
+                caption = f"{caption}; Key: {key_scale}"[:2000]
+            if time_signature:
+                meter = "6/8" if time_signature == "6" else f"{time_signature}/4"
+                caption = f"{caption}; Time signature: {meter}"[:2000]
+            if not caption.strip():
+                caption = f"{genre}, {bpm} BPM"
+            if len(caption) > 2000:
+                caption = caption[:2000].rstrip(" ;,.")
+            mastering_raw = payload.get("mastering", {})
+            if not isinstance(mastering_raw, dict):
+                mastering_raw = {}
+            mastering = {
+                "enabled": bool(mastering_raw.get("enabled", False)),
+                "preset": str(mastering_raw.get("preset", "balanced")),
+                "intensity": max(0, min(100, int(mastering_raw.get("intensity", 60)))),
+            }
+            blend_raw = payload.get("sampleBlend", {})
+            if not isinstance(blend_raw, dict):
+                blend_raw = {}
+            blend = {
+                "enabled": bool(blend_raw.get("enabled", False)),
+                "level": max(0, min(100, int(blend_raw.get("level", 25)))),
+                "mode": str(blend_raw.get("mode", "repeat")) if blend_raw.get("mode") in {"repeat", "once"} else "repeat",
+                "beats": int(blend_raw.get("beats", 4)) if blend_raw.get("beats") in {1, 2, 4} else 4,
+                "role": str(blend_raw.get("role", "beat")) if blend_raw.get("role") in {"beat", "instrument"} else "beat",
+            }
+            api_payload = {"caption": caption, "lyrics": lyrics, "bpm": bpm, "batch": take_count, "music": True}
+            if key_scale:
+                api_payload["keyscale"] = key_scale
+            if time_signature:
+                api_payload["timesignature"] = int(time_signature)
+            response = read_json_response(api_request("/api/sessions", payload=api_payload, timeout=60))
+            session_ids = response.get("batch") if isinstance(response.get("batch"), list) else [response.get("id")]
+            session_ids = [str(session_id) for session_id in session_ids if session_id]
+            if not session_ids:
+                raise BridgeError("ACE Music Flash did not accept the song request.")
+            task_id = uuid.uuid4().hex
+            TASKS[task_id] = {
+                "title": title,
+                "sessions": session_ids,
+                "sessionState": {session_id: {"seq": 0, "status": "queued", "duration": 0.0, "audioSeconds": 0.0, "stage": "Composing"} for session_id in session_ids},
+                "mastering": mastering,
+                "sampleBlend": blend,
+                "samplePaths": sample_paths,
+                "bpm": bpm,
+                "created": time.time(),
+            }
+            self.send_json({"taskId": task_id, "status": "queued", "title": title}, 202)
+        except BridgeError as error:
+            self.send_json({"error": str(error)}, error.status)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError, AttributeError) as error:
+            self.send_json({"error": f"Invalid song settings: {error}"}, 400)
+        except OSError as error:
+            self.send_json({"error": f"Couldn't create the song request: {error}"}, 502)
 
     def do_POST(self) -> None:
         if not self.local_request_only():
             return
         route = urllib.parse.urlsplit(self.path).path
+        if route == "/api/generate":
+            self.start_flash_generation()
+            return
+        if route == "/api/analyze":
+            self.send_json({"error": "ACE Music v1 Flash does not provide ACE-Step's audio-analysis endpoint."}, 501)
+            return
+        if route == "/api/polish":
+            self.send_json({"error": "ACE Music v1 Flash does not provide ACE-Step's prompt-polishing endpoint."}, 501)
+            return
+        if route == "/api/reference":
+            self.send_json({"error": "ACE Music v1 Flash does not accept reference audio. You can still blend saved samples into completed songs."}, 501)
+            return
         if route == "/api/samples":
             self.upload_sample()
             return
         if route == "/api/samples/cut":
             self.cut_sample()
-            return
-        if route == "/api/reference":
-            self.upload_reference()
-            return
-        if route == "/api/analyze":
-            self.analyze_audio()
-            return
-        if route == "/api/polish":
-            self.polish_music_brief()
             return
         if route == "/api/download":
             try:
@@ -1077,8 +966,7 @@ class SonoraHandler(BaseHTTPRequestHandler):
                     import shutil
                     shutil.copyfile(source_path, temporary_mp3)
                 else:
-                    import imageio_ffmpeg
-                    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+                    ffmpeg = ffmpeg_executable()
                     completed = subprocess.run(
                         [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source_path), "-vn", "-codec:a", "libmp3lame", "-b:a", "192k", "-map_metadata", "0", str(temporary_mp3)],
                         capture_output=True,
@@ -1102,166 +990,13 @@ class SonoraHandler(BaseHTTPRequestHandler):
                 if temporary_mp3 is not None:
                     temporary_mp3.unlink(missing_ok=True)
             return
-        if route != "/api/generate":
-            self.send_error(404)
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > MAX_BODY_BYTES:
-                raise BridgeError("The song brief is empty or too large.", 413)
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise BridgeError("Invalid song brief.", 400)
-            lyrics = str(payload.get("lyrics", ""))[:10_000]
-            title = str(payload.get("title", "Untitled song"))[:64].strip() or "Untitled song"
-            genre = str(payload.get("genre", "Indie pop"))[:160].strip() or "Any genre"
-            mood = str(payload.get("mood", ""))[:320].strip()
-            vocals = str(payload.get("vocals", "Female vocals"))[:40].strip()
-            vocal_direction = str(payload.get("vocalDirection", ""))[:240].strip()
-            vocal_language = str(payload.get("vocalLanguage", "en"))[:16].strip() or "en"
-            key_scale = str(payload.get("keyScale", ""))[:40].strip()
-            time_signature = str(payload.get("timeSignature", ""))[:8].strip()
-            if time_signature and time_signature not in {"2", "3", "4", "6"}:
-                raise BridgeError("Choose a supported meter: 2/4, 3/4, 4/4, or 6/8.", 400)
-            style_prompt = str(payload.get("stylePrompt", ""))[:4_000].strip()
-            vocal_balance = str(payload.get("vocalBalance", "balanced"))
-            if vocal_balance not in {"vocal-forward", "balanced", "music-forward"}:
-                vocal_balance = "balanced"
-            polished_caption = bool(payload.get("polishedCaption", False))
-            sample_ids_raw = payload.get("sampleIds", [])
-            if not isinstance(sample_ids_raw, list):
-                sample_ids_raw = []
-            sample_ids = list(dict.fromkeys(str(sample_id)[:100] for sample_id in sample_ids_raw))
-            if len(sample_ids) > 16:
-                raise BridgeError("Select 16 samples or fewer for one generation.", 400)
-            selected_sample_paths = []
-            for sample_id in sample_ids:
-                sample_path = sample_path_for_id(sample_id)
-                if not sample_path:
-                    raise BridgeError(f"Sample {sample_id!r} is no longer in the local library. Refresh the sample list and try again.", 400)
-                selected_sample_paths.append(sample_path)
-            take_count = max(1, min(2, int(payload.get("takeCount", 2))))
-            sample_blend_raw = payload.get("sampleBlend", {})
-            if not isinstance(sample_blend_raw, dict):
-                sample_blend_raw = {}
-            sample_blend_enabled = bool(sample_blend_raw.get("enabled", False))
-            sample_reference_enabled = bool(payload.get("sampleReferenceEnabled", True))
-            sample_blend_level = max(0, min(100, int(sample_blend_raw.get("level", 25))))
-            sample_blend_mode = str(sample_blend_raw.get("mode", "repeat"))
-            if sample_blend_mode not in {"repeat", "once"}:
-                sample_blend_mode = "repeat"
-            sample_blend_beats = int(sample_blend_raw.get("beats", 4))
-            if sample_blend_beats not in {1, 2, 4}:
-                sample_blend_beats = 4
-            sample_blend_role = str(sample_blend_raw.get("role", "beat"))
-            if sample_blend_role not in {"beat", "instrument"}:
-                sample_blend_role = "beat"
-            mastering_raw = payload.get("mastering", {})
-            if not isinstance(mastering_raw, dict):
-                mastering_raw = {}
-            mastering = {
-                "enabled": bool(mastering_raw.get("enabled", False)),
-                "preset": str(mastering_raw.get("preset", "balanced")),
-                "intensity": max(0, min(100, int(mastering_raw.get("intensity", 60)))),
-            }
-            bpm = max(30, min(300, int(payload.get("bpm", 96))))
-            if not lyrics and vocals != "Instrumental":
-                raise BridgeError("Add some lyrics, or select Instrumental vocals.", 400)
-            vocal_preset = {
-                "Instrumental": "instrumental, no vocals",
-                "Duet": "male and female duet vocals",
-                "Male vocals": "male lead vocals",
-                "Female vocals": "female lead vocals",
-            }.get(vocals, "")
-            base_prompt = style_prompt[:MAX_CAPTION_CHARS].strip() if polished_caption else build_music_caption({
-                **payload,
-                "genre": genre,
-                "mood": mood,
-                "vocalBalance": vocal_balance,
-                "hasLyrics": bool(lyrics.strip()) and vocals != "Instrumental",
-                "stylePrompt": style_prompt,
-                "vocalDirection": vocal_direction,
-            }, vocal_preset)
-            prompt = add_generation_directions(
-                base_prompt, vocal_balance, bool(lyrics.strip()) and vocals != "Instrumental"
-            )
-            sample_reference_enabled = sample_reference_enabled and bool(selected_sample_paths)
-            if sample_blend_enabled and not selected_sample_paths:
-                raise BridgeError("Select at least one library sample before enabling the audible blend.", 400)
-            request_payload = {
-                "prompt": prompt,
-                "lyrics": lyrics,
-                "thinking": vocals != "Instrumental",
-                "use_format": False,
-                "use_cot_caption": False,
-                "use_cot_language": False,
-                "model": "acestep-v15-turbo",
-                "bpm": bpm,
-                "key_scale": key_scale,
-                "time_signature": time_signature,
-                "vocal_language": vocal_language,
-                "audio_duration": None,
-                "batch_size": take_count,
-                "allow_lm_batch": True,
-                "inference_steps": 8,
-                "shift": 3.0,
-                "audio_format": "wav",
-                "lm_model_path": "acestep-5Hz-lm-0.6B",
-                "lm_backend": "pt",
-                "track_name": title,
-            }
-            task_sample_paths = []
-            if selected_sample_paths and (sample_reference_enabled or sample_blend_enabled):
-                try:
-                    import shutil
-                    paths_for_task = selected_sample_paths if sample_blend_enabled else selected_sample_paths[:1]
-                    for selected_path in paths_for_task:
-                        descriptor, sample_copy = tempfile.mkstemp(prefix="sonora-sample-", suffix=selected_path.suffix, dir=tempfile.gettempdir())
-                        os.close(descriptor)
-                        task_sample_path = Path(sample_copy)
-                        task_sample_paths.append(task_sample_path)
-                        shutil.copyfile(selected_path, task_sample_path)
-                        BLEND_FILES.add(task_sample_path)
-                except OSError:
-                    for sample_copy in task_sample_paths:
-                        sample_copy.unlink(missing_ok=True)
-                        BLEND_FILES.discard(sample_copy)
-                    raise
-            if task_sample_paths and sample_reference_enabled:
-                request_payload["reference_audio_path"] = str(task_sample_paths[0])
-            try:
-                result = read_json_response(api_request("/release_task", payload=request_payload, timeout=30))
-                task_id = result.get("data", {}).get("task_id")
-                if not task_id:
-                    raise BridgeError(result.get("error") or "ACE-Step did not accept the song request.")
-            except Exception:
-                for sample_copy in task_sample_paths:
-                    sample_copy.unlink(missing_ok=True)
-                    BLEND_FILES.discard(sample_copy)
-                raise
-            TASKS[task_id] = {
-                "title": title,
-                "mastering": mastering,
-                "takeCount": take_count,
-                "sampleBlend": {"enabled": sample_blend_enabled, "level": sample_blend_level, "mode": sample_blend_mode, "beats": sample_blend_beats, "role": sample_blend_role},
-                "bpm": bpm,
-                "samplePaths": task_sample_paths,
-                "created": time.time(),
-            }
-            self.send_json({"taskId": task_id, "status": "queued", "title": title}, 202)
-        except BridgeError as error:
-            self.send_json({"error": str(error)}, error.status)
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as error:
-            self.send_json({"error": f"Invalid song settings: {error}"}, 400)
-        except OSError as error:
-            self.send_json({"error": f"Couldn't create the song request: {error}"}, 502)
 
 
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), SonoraHandler)
     server.daemon_threads = True
     print(f"Sonora local studio: http://{HOST}:{PORT}")
-    print(f"ACE-Step API: {ACE_URL}")
+    print(f"ACE Music Flash API: {FLASH_URL}")
     print(f"Generated songs are saved to: {OUTPUT_DIR}")
     try:
         server.serve_forever()
@@ -1269,11 +1004,6 @@ def main() -> None:
         print("\nStopping Sonora local studio.")
     finally:
         server.server_close()
-        for reference_path in {*REFERENCES.values(), *BLEND_FILES}:
-            try:
-                reference_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 if __name__ == "__main__":

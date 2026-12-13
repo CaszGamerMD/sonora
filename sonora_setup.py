@@ -1,9 +1,10 @@
-"""Read-only prerequisite checker used by the Sonora first-run installer."""
+"""Read-only prerequisite checker for the Sonora ACE Music Flash app."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -12,24 +13,19 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from sonora_config import ACE_DIR, ACE_PYTHON, APP_DIR, LOG_DIR, MODEL_DIR, OUTPUT_DIR
+from sonora_config import APP_DIR, FLASH_EXE, FLASH_INSTALL_DIR, LOG_DIR, MODEL_DIR, OUTPUT_DIR, USER_DATA_DIR
 
-API_URL = "http://127.0.0.1:8001"
-BRIDGE_URL = "http://127.0.0.1:5174/api/status"
-BRIDGE_VERSION = 14
-REQUIRED_MODELS = (
-    "Qwen3-Embedding-0.6B",
-    "acestep-v15-turbo",
-    "acestep-5Hz-lm-0.6B",
-    "vae",
-)
+FLASH_PORTS = range(23765, 23785)
+BRIDGE_PORTS = range(5174, 5200)
+BRIDGE_VERSION = 15
+LANGUAGE_MODELS = ("lm-int4", "lm-int8", "lm", "lm-fp8", "lm-mxfp8")
 
 
 def result(name: str, status: str, details: str, *, required: bool = True) -> dict[str, Any]:
     return {"name": name, "status": status, "details": details, "required": required}
 
 
-def get_json(url: str, timeout: float = 2.0) -> dict[str, Any] | None:
+def get_json(url: str, timeout: float = 1.0) -> dict[str, Any] | None:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
@@ -38,9 +34,9 @@ def get_json(url: str, timeout: float = 2.0) -> dict[str, Any] | None:
         return None
 
 
-def directory_has_files(path: Path) -> bool:
+def directory_has_model_file(path: Path) -> bool:
     try:
-        return path.is_dir() and next(path.iterdir(), None) is not None
+        return path.is_dir() and any(file.is_file() and file.stat().st_size > 1024**2 for file in path.rglob("*"))
     except OSError:
         return False
 
@@ -54,94 +50,94 @@ def discover_disk_path(path: Path) -> Path:
 
 def check_environment() -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
-
     if getattr(sys, "frozen", False):
         app_files_ok = all((APP_DIR / name).is_file() for name in ("index.html", "app.js", "styles.css"))
     else:
         app_files_ok = (APP_DIR / "index.html").is_file() and (APP_DIR / "app_server.py").is_file()
-    checks.append(result(
-        "Sonora application files",
-        "ready" if app_files_ok else "missing",
-        str(APP_DIR),
-    ))
+    checks.append(result("Sonora application files", "ready" if app_files_ok else "missing", str(APP_DIR)))
 
-    ace_source_ok = (ACE_DIR / "acestep" / "api_server.py").is_file()
-    checks.append(result(
-        "ACE-Step installation",
-        "ready" if ace_source_ok else "missing",
-        str(ACE_DIR),
-    ))
-
-    ace_python_ok = ACE_PYTHON.is_file()
-    python_detail = str(ACE_PYTHON)
-    if ace_python_ok:
+    cli_ready = FLASH_EXE.is_file()
+    cli_detail = str(FLASH_EXE)
+    if cli_ready:
         try:
-            completed = subprocess.run(
-                [str(ACE_PYTHON), "--version"], capture_output=True, text=True,
-                timeout=10, check=False,
-            )
-            python_detail = (completed.stdout or completed.stderr).strip() or python_detail
-            ace_python_ok = completed.returncode == 0
-        except (OSError, subprocess.TimeoutExpired) as error:
-            ace_python_ok = False
-            python_detail = f"{python_detail} ({error})"
-    checks.append(result(
-        "ACE-Step Python runtime",
-        "ready" if ace_python_ok else "missing",
-        python_detail,
-    ))
+            completed = subprocess.run([str(FLASH_EXE), "--version"], capture_output=True, text=True, timeout=15, check=False)
+            cli_detail = (completed.stdout or completed.stderr).strip() or cli_detail
+            cli_ready = completed.returncode == 0
+        except (OSError, subprocess.SubprocessError) as error:
+            cli_ready = False
+            cli_detail = f"{cli_detail} ({error})"
+    checks.append(result("ACE Music Flash CLI", "ready" if cli_ready else "missing", cli_detail))
 
-    present_models = [name for name in REQUIRED_MODELS if directory_has_files(MODEL_DIR / name)]
-    missing_models = [name for name in REQUIRED_MODELS if name not in present_models]
-    models_ready = not missing_models
+    shared_ready = all(directory_has_model_file(MODEL_DIR / name) for name in ("dit", "decoder"))
+    language_ready = any(directory_has_model_file(MODEL_DIR / name) for name in LANGUAGE_MODELS)
+    models_ready = shared_ready and language_ready
+    found = [name for name in ("dit", "decoder", *LANGUAGE_MODELS) if directory_has_model_file(MODEL_DIR / name)]
     checks.append(result(
-        "Required model files",
+        "ACE Music Flash model weights",
         "ready" if models_ready else "missing",
-        f"Found {len(present_models)}/{len(REQUIRED_MODELS)} under {MODEL_DIR}"
-        + (f"; missing: {', '.join(missing_models)}" if missing_models else ""),
+        f"Found {', '.join(found) if found else 'no model folders'} under {MODEL_DIR}; requires dit, decoder, and a language-model precision.",
     ))
 
     disk_path = discover_disk_path(MODEL_DIR)
     try:
-        free_bytes = shutil.disk_usage(disk_path).free
-        free_gb = free_bytes / (1024 ** 3)
-        enough_space = free_gb >= 15
+        free_gb = shutil.disk_usage(disk_path).free / 1024**3
         checks.append(result(
             "Model storage space",
-            "ready" if enough_space else "low",
-            f"{free_gb:.1f} GB free at {disk_path}; allow at least 15 GB for the selected models and download staging.",
+            "ready" if free_gb >= 15 else "low",
+            f"{free_gb:.1f} GB free at {disk_path}; keep at least 15 GB free before first-run model setup.",
         ))
     except OSError as error:
         checks.append(result("Model storage space", "unknown", str(error)))
 
+    for name, variable, default in (
+        ("Inference environment space", "ACEMUSIC_RUNTIME_DIR", USER_DATA_DIR / "ACE Music Flash Runtime"),
+        ("Download cache space", "UV_CACHE_DIR", USER_DATA_DIR / "ace-music-cache"),
+    ):
+        location = Path(os.environ.get(variable, str(default))).expanduser()
+        try:
+            free_gb = shutil.disk_usage(discover_disk_path(location)).free / 1024**3
+            checks.append(result(
+                name,
+                "ready" if free_gb >= 10 else "low",
+                f"{free_gb:.1f} GB free for {location}; allow at least 10 GB for first-run inference setup.",
+            ))
+        except OSError as error:
+            checks.append(result(name, "unknown", str(error)))
+
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi:
         try:
-            gpu = subprocess.run(
-                [nvidia_smi, "--query-gpu=name,memory.total", "--format=csv,noheader"],
-                capture_output=True, text=True, timeout=8, check=False,
-            )
-            gpu_detail = gpu.stdout.strip() if gpu.returncode == 0 and gpu.stdout.strip() else (gpu.stderr.strip() or "NVIDIA GPU not detected")
-            checks.append(result("NVIDIA GPU", "detected" if gpu.returncode == 0 and gpu.stdout.strip() else "not detected", gpu_detail, required=False))
-        except (OSError, subprocess.TimeoutExpired) as error:
+            gpu = subprocess.run([nvidia_smi, "--query-gpu=name,memory.total", "--format=csv,noheader"], capture_output=True, text=True, timeout=8, check=False)
+            detail = gpu.stdout.strip() if gpu.returncode == 0 and gpu.stdout.strip() else (gpu.stderr.strip() or "NVIDIA GPU not detected")
+            checks.append(result("NVIDIA GPU", "detected" if gpu.returncode == 0 and gpu.stdout.strip() else "not detected", detail, required=False))
+        except (OSError, subprocess.SubprocessError) as error:
             checks.append(result("NVIDIA GPU", "unknown", str(error), required=False))
     else:
-        checks.append(result("NVIDIA GPU", "not detected", "nvidia-smi is unavailable; CPU or another supported backend may still be possible.", required=False))
+        checks.append(result("NVIDIA GPU", "not detected", "nvidia-smi is unavailable; check the ACE Music hardware requirements.", required=False))
 
-    api = get_json(f"{API_URL}/health")
-    api_data = (api or {}).get("data", {})
-    api_ready = api_data.get("status") == "ok" and bool(api_data.get("models_initialized"))
-    if api_ready:
-        api_status, api_detail = "ready", f"{api_data.get('loaded_model', 'ACE-Step')} at {API_URL}"
-    elif api:
-        api_status, api_detail = "loading", f"ACE-Step is responding but models are not ready at {API_URL}"
+    flash_host = None
+    for port in FLASH_PORTS:
+        identity = get_json(f"http://127.0.0.1:{port}/api/identity")
+        if identity and identity.get("service") == "acemusic":
+            flash_host = f"http://127.0.0.1:{port}"
+            break
+    if flash_host:
+        info = get_json(f"{flash_host}/api/info")
+        readiness = (info or {}).get("readiness", "unknown")
+        status = "ready" if readiness == "ready" else "loading"
+        details = f"{flash_host}; readiness={readiness}"
     else:
-        api_status, api_detail = "stopped", f"No local API response at {API_URL}; the launcher can start it."
-    checks.append(result("Local ACE-Step service", api_status, api_detail, required=False))
+        status, details = "stopped", "No ACE Music Flash service responded on ports 23765–23784; Sonora starts it when launched."
+    checks.append(result("Local ACE Music Flash service", status, details, required=False))
 
-    bridge = get_json(BRIDGE_URL)
+    bridge = None
+    for port in BRIDGE_PORTS:
+        candidate = get_json(f"http://127.0.0.1:{port}/api/status")
+        if candidate and candidate.get("engine") == "ACE Music v1 Flash":
+            bridge = candidate
+            break
     if bridge is None:
-        bridge_status, bridge_detail = "stopped", "No local Sonora bridge response; the launcher can start it."
+        bridge_status, bridge_detail = "stopped", "No local Sonora bridge responded; the desktop launcher starts it."
     else:
         version = int(bridge.get("bridgeVersion", 0) or 0)
         bridge_status = "ready" if version >= BRIDGE_VERSION else "outdated"
@@ -154,9 +150,9 @@ def check_environment() -> dict[str, Any]:
     except (ImportError, ValueError):
         webview_found = False
     checks.append(result(
-        "Python desktop wrapper (development launcher)",
+        "Python desktop wrapper (development only)",
         "ready" if webview_found else "missing",
-        f"Python {sys.version.split()[0]} at {sys.executable}; the packaged app is intended to bundle this runtime.",
+        f"Python {sys.version.split()[0]} at {sys.executable}; the packaged app bundles its runtime.",
         required=False,
     ))
 
@@ -165,7 +161,7 @@ def check_environment() -> dict[str, Any]:
         "ready": required_ok,
         "paths": {
             "app": str(APP_DIR),
-            "aceStep": str(ACE_DIR),
+            "flashRuntime": str(FLASH_INSTALL_DIR),
             "models": str(MODEL_DIR),
             "songsAndSamples": str(OUTPUT_DIR),
             "logs": str(LOG_DIR),
@@ -175,7 +171,7 @@ def check_environment() -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Check whether this PC is ready to run Sonora locally.")
+    parser = argparse.ArgumentParser(description="Check whether this PC is ready to run Sonora and ACE Music Flash locally.")
     parser.add_argument("--json", action="store_true", help="Print machine-readable setup results.")
     args = parser.parse_args()
     report = check_environment()
@@ -184,10 +180,7 @@ def main() -> int:
     else:
         print("Sonora setup check (read-only; no services are started or stopped)\n")
         for item in report["checks"]:
-            if item["status"] in {"ready", "detected"}:
-                marker = "OK"
-            else:
-                marker = "CHECK" if item["required"] else "INFO"
+            marker = "OK" if item["status"] in {"ready", "detected"} else "CHECK" if item["required"] else "INFO"
             print(f"[{marker}] {item['name']}: {item['details']}")
         print(f"\nRequired setup: {'ready' if report['ready'] else 'incomplete'}")
         print(f"Logs: {report['paths']['logs']}")

@@ -1,4 +1,4 @@
-"""Per-user paths for Sonora and its external ACE-Step runtime.
+"""Per-user paths for Sonora and its external ACE Music Flash runtime.
 
 Every location can be overridden with an environment variable so the same
 launcher can work in development, portable installs, and a future installer.
@@ -40,19 +40,6 @@ def configured_path(name: str, default: Path, setting: str | None = None) -> Pat
     return Path(os.path.expandvars(value)).expanduser()
 
 
-def find_ace_python(root: Path) -> Path:
-    """Find ACE-Step's venv or official Windows portable interpreter."""
-    for relative in (
-        Path(".venv/Scripts/python.exe"),
-        Path("python_embedded/python.exe"),
-        Path("python_embeded/python.exe"),
-    ):
-        candidate = root / relative
-        if candidate.is_file():
-            return candidate
-    return root / ".venv" / "Scripts" / "python.exe"
-
-
 APP_DEFAULT = (
     Path(getattr(sys, "_MEIPASS"))
     if getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None)
@@ -61,8 +48,20 @@ APP_DEFAULT = (
 USER_DATA_DEFAULT = _local_app_data() / "Sonora Studio"
 APP_DIR = configured_path("SONORA_APP_DIR", APP_DEFAULT, "app_dir")
 USER_DATA_DIR = configured_path("SONORA_USER_DATA_DIR", USER_DATA_DEFAULT, "user_data_dir")
-ACE_DIR = configured_path("SONORA_ACE_ROOT", Path.home() / "AI" / "ACE-Step-1.5", "ace_root")
-MODEL_DIR = configured_path("SONORA_MODELS_DIR", Path.home() / "AI" / "ace-step-models", "models_dir")
+FLASH_INSTALL_DIR = configured_path(
+    "SONORA_FLASH_INSTALL_DIR",
+    USER_DATA_DIR / "ACE Music Flash",
+    "flash_install_dir",
+)
+FLASH_EXE = configured_path(
+    "SONORA_FLASH_EXE",
+    FLASH_INSTALL_DIR / "acemusic.exe",
+    "flash_exe",
+)
+MODEL_DIR = configured_path(
+    "SONORA_FLASH_MODELS_DIR",
+    Path.home() / "AI" / "ACE-Music-Flash" / "models",
+    "flash_models_dir",
+)
 OUTPUT_DIR = configured_path("SONORA_OUTPUT_DIR", Path.home() / "Music" / "Sonora", "output_dir")
 LOG_DIR = configured_path("SONORA_LOG_DIR", USER_DATA_DIR / "logs", "log_dir")
-ACE_PYTHON = configured_path("SONORA_ACE_PYTHON", find_ace_python(ACE_DIR), "ace_python")

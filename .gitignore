@@ -1,0 +1,22 @@
+# Python caches
+__pycache__/
+*.py[cod]
+
+# PyInstaller/build outputs
+/build/
+/dist/
+
+# Local data, logs, and secrets
+.env
+.env.*
+!.env.example
+*.log
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.m4a
+*.aac
+
+# Windows shell artifact
+/NUL

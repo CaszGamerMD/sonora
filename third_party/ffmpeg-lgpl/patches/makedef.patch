@@ -1,0 +1,42 @@
+--- a/compat/windows/makedef
++++ b/compat/windows/makedef
+@@ -27,6 +27,13 @@
+ vscript=$1
+ shift
+ 
++response_file=
++if [ $# -eq 1 ] && [ "${1#@}" != "$1" ]; then
++    response_file=${1#@}
++    object_args=$(cat "$response_file") || exit 1
++    set -- $object_args
++fi
++
+ if [ ! -f "$vscript" ]; then
+     echo "Version script does not exist" >&2
+     exit 1
+@@ -46,7 +53,11 @@
+ trap 'rm -f -- $libname' EXIT
+ 
+ if [ -n "$AR" ]; then
+-    $AR rcs ${libname} $@ >/dev/null
++    if [ -n "$response_file" ]; then
++        $AR rcs ${libname} "@${response_file}" >/dev/null
++    else
++        $AR rcs ${libname} $@ >/dev/null
++    fi
+ else
+     machine_flag=""
+     case "$LDFLAGS" in
+@@ -54,7 +65,11 @@
+         machine_flag="-machine:arm64ec"
+         ;;
+     esac
+-    lib.exe ${machine_flag} -out:${libname} $@ >/dev/null
++    if [ -n "$response_file" ]; then
++        lib.exe ${machine_flag} -out:${libname} "@${response_file}" >/dev/null
++    else
++        lib.exe ${machine_flag} -out:${libname} $@ >/dev/null
++    fi
+ fi
+ if [ $? != 0 ]; then
+     echo "Could not create temporary library." >&2

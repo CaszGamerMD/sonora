@@ -4,6 +4,17 @@ from pathlib import Path
 
 root = Path(SPECPATH)
 app_exe = root / "dist" / "SonoraStudio.exe"
+ffmpeg_payload = root / "third_party" / "ffmpeg-lgpl"
+ffmpeg_payload_files = [
+    (str(path), f"licenses/ffmpeg-lgpl/{path.relative_to(ffmpeg_payload).parent.as_posix()}")
+    for path in sorted(ffmpeg_payload.rglob("*"))
+    if path.is_file() and path.relative_to(ffmpeg_payload).parts[0] != "binaries"
+]
+ffmpeg_payload_files += [
+    (str(path), "ffmpeg")
+    for path in sorted((ffmpeg_payload / "binaries").iterdir())
+    if path.is_file()
+]
 if not app_exe.is_file():
     raise FileNotFoundError(f"Build the Sonora application first: {app_exe}")
 
@@ -11,7 +22,7 @@ a = Analysis(
     [str(root / "sonora_installer.py")],
     pathex=[str(root)],
     binaries=[],
-    datas=[(str(app_exe), ".")],
+    datas=[(str(app_exe), "."), *ffmpeg_payload_files],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
