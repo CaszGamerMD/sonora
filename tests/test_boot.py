@@ -53,7 +53,8 @@ def test_specs_splash_and_version_resources():
     studio_spec = (ROOT / "sonora.spec").read_text(encoding="utf-8")
     assert "Splash(" in setup_spec and "sonora-setup-splash.png" in setup_spec
     assert "sonora_setup_version.txt" in setup_spec
-    assert "Splash(" in studio_spec and "sonora-studio-splash.png" in studio_spec
+    assert "exclude_binaries=True" in studio_spec and "COLLECT(" in studio_spec
+    assert "splash = Splash" not in studio_spec
     assert "sonora_studio_version.txt" in studio_spec
     setup_version = (ROOT / "assets" / "sonora_setup_version.txt").read_text(encoding="utf-8")
     studio_version = (ROOT / "assets" / "sonora_studio_version.txt").read_text(encoding="utf-8")

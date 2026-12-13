@@ -6,7 +6,20 @@
 from pathlib import Path
 
 root = Path(SPECPATH)
-app_exe = root / "dist" / "SonoraStudio.exe"
+app_dir = root / "dist" / "SonoraStudio"
+
+
+def bundle_tree(source: Path, dest: str) -> list[tuple[str, str]]:
+    files = []
+    for path in sorted(source.rglob("*")):
+        if not path.is_file():
+            continue
+        parent = path.relative_to(source).parent.as_posix()
+        target = dest if parent == "." else f"{dest}/{parent}"
+        files.append((str(path), target))
+    return files
+
+
 ffmpeg_payload = root / "third_party" / "ffmpeg-lgpl"
 ffmpeg_payload_files = [
     (str(path), f"licenses/ffmpeg-lgpl/{path.relative_to(ffmpeg_payload).parent.as_posix()}")
@@ -18,14 +31,14 @@ ffmpeg_payload_files += [
     for path in sorted((ffmpeg_payload / "binaries").iterdir())
     if path.is_file()
 ]
-if not app_exe.is_file():
-    raise FileNotFoundError(f"Build the Sonora application first: {app_exe}")
+if not (app_dir / "SonoraStudio.exe").is_file():
+    raise FileNotFoundError(f"Build the Sonora application first: {app_dir / 'SonoraStudio.exe'}")
 
 a = Analysis(
     [str(root / "sonora_installer.py")],
     pathex=[str(root)],
     binaries=[],
-    datas=[(str(app_exe), "."), (str(root / "LICENSES" / "THIRD_PARTY.md"), "LICENSES"), *ffmpeg_payload_files],
+    datas=[*bundle_tree(app_dir, "SonoraStudio"), (str(root / "LICENSES" / "THIRD_PARTY.md"), "LICENSES"), *ffmpeg_payload_files],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

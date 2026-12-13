@@ -37,7 +37,7 @@ jobs:
       - name: Run tests
         run: python -m pytest
 
-      - name: Build SonoraStudio.exe
+      - name: Build the SonoraStudio folder
         run: python -m PyInstaller --noconfirm sonora.spec
 
       - name: Build SonoraSetup.exe
@@ -46,13 +46,14 @@ jobs:
       - name: Pack a portable folder
         shell: pwsh
         run: |
-          $root = "dist/SonoraStudio-portable"
-          New-Item -ItemType Directory -Force -Path "$root/ffmpeg", "$root/LICENSES" | Out-Null
-          Copy-Item "dist/SonoraStudio.exe" $root
-          Copy-Item "third_party/ffmpeg-lgpl/binaries/*" "$root/ffmpeg"
-          Copy-Item "third_party/ffmpeg-lgpl" "$root/LICENSES/ffmpeg-lgpl" -Recurse
-          Remove-Item "$root/LICENSES/ffmpeg-lgpl/binaries" -Recurse -Force
-          Copy-Item "LICENSES/THIRD_PARTY.md" "$root/LICENSES"
+          $app = "dist/SonoraStudio"
+          if (-not (Test-Path "$app/SonoraStudio.exe")) { throw "The onedir build did not produce dist/SonoraStudio/SonoraStudio.exe" }
+          New-Item -ItemType Directory -Force -Path "$app/ffmpeg", "$app/LICENSES" | Out-Null
+          Copy-Item "third_party/ffmpeg-lgpl/binaries/*" "$app/ffmpeg"
+          Copy-Item "third_party/ffmpeg-lgpl" "$app/LICENSES/ffmpeg-lgpl" -Recurse
+          Remove-Item "$app/LICENSES/ffmpeg-lgpl/binaries" -Recurse -Force
+          Copy-Item "LICENSES/THIRD_PARTY.md" "$app/LICENSES"
+          $root = $app
           if (Test-Path "dist/SonoraStudio-portable.zip") { Remove-Item "dist/SonoraStudio-portable.zip" -Force }
           Compress-Archive -Path $root -DestinationPath "dist/SonoraStudio-portable.zip"
 
