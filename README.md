@@ -12,7 +12,7 @@ Windows SmartScreen may say “Windows protected your PC” because these builds
 
 **SonoraStudio-portable.zip** is the same app, FFmpeg, and license files without the setup window. Unzip it and run `SonoraStudio\SonoraStudio.exe`.
 
-Every push and pull request builds these files in GitHub Actions. A version tag publishes them on a Release. See [Cutting a release](#cutting-a-release).
+Every push and pull request builds these files in GitHub Actions. Publishing a GitHub Release, or pushing a version tag such as `0.1.0` or `v1.0.0`, attaches them to that release. See [Cutting a release](#cutting-a-release).
 
 ## Engines
 
@@ -88,14 +88,20 @@ On Windows, after installing:
 
 ## Cutting a release
 
-From an up-to-date `main`:
+Publish a release on GitHub. Open [Releases](https://github.com/CaszGamerMD/sonora/releases), draft a new release, and choose or create the tag. `0.1.0` and `v0.1.0` both work. Write the notes in that form; GitHub can generate them there. When you publish, the Windows workflow runs the tests, builds `SonoraSetup.exe` and `SonoraStudio-portable.zip`, and attaches those files to the release you just published. The release name and notes you entered stay as you wrote them. Publishing the same tag again replaces those two files.
+
+Pushing a tag does the same build and creates the GitHub Release when one does not exist yet:
 
 ```bash
 git tag v1.0.0
 git push origin v1.0.0
 ```
 
-Use a `v` prefix and a version, for example `v1.0.0` or `v1.2.3`. The Windows workflow runs the tests, builds `SonoraSetup.exe` and `SonoraStudio-portable.zip`, and opens a GitHub Release with those files and notes generated from the commits since the previous tag. No certificate, token, or other secret is required for that step. Signing the executables can be added later; do not commit a certificate or a signing password.
+`git tag 0.1.0` works too. That path fills in generated notes when it creates the release.
+
+To attach the files to a release that is already published, such as 0.1.0: open **Actions**, choose **Windows installer**, choose **Run workflow**, leave the branch on `main`, and enter the tag `0.1.0`. The run checks out that tag, builds it, and uploads the installer and the portable zip onto that release, replacing assets that are already there.
+
+No certificate, token, or other secret is required. Signing the executables can be added later; do not commit a certificate or a signing password.
 
 ## Licensing
 
